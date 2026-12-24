@@ -1,3 +1,4 @@
+// cspell:words loanbroker
 #include <xrpl/tx/transactors/lending/LoanSet.h>
 
 #include <xrpl/basics/Log.h>
@@ -7,6 +8,7 @@
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/CredentialHelpers.h>
 #include <xrpl/ledger/helpers/LendingHelpers.h>
@@ -101,7 +103,8 @@ LoanSet::preflight(PreflightContext const& ctx)
 
     if (counterPartySig)
     {
-        if (auto const ret = xrpl::detail::preflightCheckSigningKey(*counterPartySig, ctx.j))
+        if (auto const ret = xrpl::detail::preflightCheckSigningKeys(
+                *counterPartySig, ctx.rules, ctx.j, !tx.isFlag(tfInnerBatchTxn)))
             return ret;
     }
 
@@ -129,6 +132,18 @@ LoanSet::preflight(PreflightContext const& ctx)
         return temINVALID;
     if (!validNumericRange(tx[~sfOverpaymentInterestRate], kMaxOverpaymentInterestRate))
         return temINVALID;
+
+    // When the overpayment interest and fee together take the whole overpayment, no part of it
+    // can reduce principal, so LoanPay would silently skip every overpayment. Both rates are
+    // range-checked above, so the sum cannot overflow.
+    if (ctx.rules.enabled(fixCleanup3_5_0) && tx.isFlag(tfLoanOverpayment) &&
+        tx[~sfOverpaymentInterestRate].value_or(0) + tx[~sfOverpaymentFee].value_or(0) >=
+            percentageToTenthBips(100).value())
+    {
+        JLOG(ctx.j.debug()) << "LoanSet: OverpaymentInterestRate plus OverpaymentFee must be "
+                               "below 100% when tfLoanOverpayment is set.";
+        return temINVALID;
+    }
 
     if (auto const paymentTotal = tx[~sfPaymentTotal]; paymentTotal && *paymentTotal <= 0)
         return temINVALID;
@@ -247,7 +262,7 @@ LoanSet::preclaim(PreclaimContext const& ctx)
         //     startDate + (paymentInterval * paymentTotal) + gracePeriod.
         // If that value is larger than "maxTime", the value
         // overflows, and we kill the transaction.
-        using TimeType = decltype(sfNextPaymentDueDate)::type::value_type;
+        using TimeType = decltype(sfNextPaymentDueDate)::Type::ValueType;
         static_assert(std::is_same_v<TimeType, std::uint32_t>);
         constexpr TimeType kMaxTime = std::numeric_limits<TimeType>::max();
         static_assert(kMaxTime == 4'294'967'295);
@@ -307,7 +322,7 @@ LoanSet::preclaim(PreclaimContext const& ctx)
     auto const brokerPseudo = brokerSle->at(sfAccount);
 
     auto const borrower = counterparty == brokerOwner ? account : counterparty;
-    if (auto const borrowerSle = ctx.view.read(keylet::account(borrower)); !borrowerSle)
+    if (auto const borrowerSle = AccountRootEntryR(borrower, ctx.view); !borrowerSle)
     {
         // It may not be possible to hit this case, because it'll fail the
         // signature check with terNO_ACCOUNT.
@@ -362,15 +377,13 @@ LoanSet::preclaim(PreclaimContext const& ctx)
         return tecLIMIT_EXCEEDED;
     }
 
-    if (vaultVersion == VaultVersion::FixedPrecision)
+    // Reject origination if the Vault is already coarsened.
+    if (vaultVersion == VaultVersion::FixedPrecision &&
+        getVaultScale(vault) != getVaultBaseScale(vault))
     {
-        // Reject origination if the Vault is already coarsened.
-        if (getVaultScale(vault) != getVaultBaseScale(vault))
-        {
-            JLOG(ctx.j.warn()) << "FixedPrecision Vault is already coarsened; no further loans can "
-                                  "be originated until it returns to its base scale.";
-            return tecLIMIT_EXCEEDED;
-        }
+        JLOG(ctx.j.warn()) << "FixedPrecision Vault is already coarsened; no further loans can "
+                              "be originated until it returns to its base scale.";
+        return tecLIMIT_EXCEEDED;
     }
 
     Asset const asset = vault->at(sfAsset);
@@ -462,7 +475,7 @@ LoanSet::doApply()
     if (!brokerSle)
         return tefBAD_LEDGER;  // LCOV_EXCL_LINE
     auto const brokerOwner = brokerSle->at(sfOwner);
-    auto const brokerOwnerSle = view.peek(keylet::account(brokerOwner));
+    auto const brokerOwnerSle = AccountRootEntryW(brokerOwner, view);
     if (!brokerOwnerSle)
         return tefBAD_LEDGER;  // LCOV_EXCL_LINE
 
@@ -475,14 +488,14 @@ LoanSet::doApply()
 
     auto const counterparty = tx[~sfCounterparty].value_or(brokerOwner);
     auto const borrower = counterparty == brokerOwner ? accountID_ : counterparty;
-    auto const borrowerSle = view.peek(keylet::account(borrower));
+    AccountRootEntryW borrowerSle(borrower, view, j_);
     if (!borrowerSle)
     {
         return tefBAD_LEDGER;  // LCOV_EXCL_LINE
     }
 
     auto const brokerPseudo = brokerSle->at(sfAccount);
-    auto const brokerPseudoSle = view.peek(keylet::account(brokerPseudo));
+    auto const brokerPseudoSle = AccountRootEntryW(brokerPseudo, view);
     if (!brokerPseudoSle)
     {
         return tefBAD_LEDGER;  // LCOV_EXCL_LINE
@@ -635,12 +648,12 @@ LoanSet::doApply()
         }
     }
 
-    increaseOwnerCount(view, borrowerSle, {}, 1, j_);
+    borrowerSle.increaseOwnerCount(1);
 
     {
         auto const balance =
             accountID_ == borrower ? preFeeBalance_ : borrowerSle->at(sfBalance).value().xrp();
-        if (balance < accountReserve(view, borrowerSle, j_))
+        if (balance < borrowerSle.reserve())
             return tecINSUFFICIENT_RESERVE;
     }
 

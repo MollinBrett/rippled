@@ -6,7 +6,7 @@
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/PaymentSandbox.h>
 #include <xrpl/ledger/ReadView.h>
-#include <xrpl/ledger/helpers/AccountRootHelpers.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/CredentialHelpers.h>
 #include <xrpl/ledger/helpers/MPTokenHelpers.h>
 #include <xrpl/ledger/helpers/PermissionedDEXHelpers.h>
@@ -40,7 +40,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <unordered_set>
 
@@ -282,6 +281,12 @@ Payment::preflight(PreflightContext const& ctx)
         }
     }
 
+    if (ctx.rules.enabled(fixCleanup3_5_0) && hasPaths && !isCanonical(tx.getFieldPathSet(sfPaths)))
+    {
+        JLOG(j.trace()) << "Malformed transaction: non-canonical path element.";
+        return temBAD_PATH;
+    }
+
     if (auto const err = credentials::checkFields(ctx.tx, ctx.rules, ctx.j); !isTesSuccess(err))
         return err;
 
@@ -387,7 +392,7 @@ Payment::preclaim(PreclaimContext const& ctx)
     STAmount const dstAmount(ctx.tx[sfAmount]);
 
     auto const k = keylet::account(dstAccountID);
-    auto const sleDst = ctx.view.read(k);
+    auto const sleDst = AccountRootEntryR(k, ctx.view);
 
     if (!sleDst)
     {
@@ -416,23 +421,21 @@ Payment::preclaim(PreclaimContext const& ctx)
             if (ctx.parentBatchId && ctx.view.rules().enabled(featureBatchV1_1))
                 return tefNO_DST_PARTIAL;
         }
-        if (dstAmount < STAmount(ctx.view.fees().reserve))
+        // accountReserve is the minimum amount that an account can have.
+        // Reserve is not scaled by load.
+        if (dstAmount < STAmount(ctx.view.fees().reserve) &&
+            !ctx.tx.isFlag(tfSponsorCreatedAccount))
         {
-            // accountReserve is the minimum amount that an account can have.
-            // Reserve is not scaled by load.
-            if (!ctx.tx.isFlag(tfSponsorCreatedAccount))
-            {
-                // The minimum amount when creating a Sponsored Account is 1 drop.
-                // Since the reserve is covered by the sponsor, you don't need to hold the
-                // 1-increment reserve yourself.
-                JLOG(ctx.j.trace()) << "Delay transaction: Destination account does not exist. "
-                                    << "Insufficient payment to create account.";
+            // The minimum amount when creating a Sponsored Account is 1 drop.
+            // Since the reserve is covered by the sponsor, you don't need to hold the
+            // 1-increment reserve yourself.
+            JLOG(ctx.j.trace()) << "Delay transaction: Destination account does not exist. "
+                                << "Insufficient payment to create account.";
 
-                // TODO: de-dupe
-                // Another transaction could create the account and then this
-                // transaction would succeed.
-                return tecNO_DST_INSUF_XRP;
-            }
+            // TODO: de-dupe
+            // Another transaction could create the account and then this
+            // transaction would succeed.
+            return tecNO_DST_INSUF_XRP;
         }
     }
     else if (ctx.tx.isFlag(tfSponsorCreatedAccount))
@@ -565,19 +568,19 @@ Payment::doApply()
 
     // Open a ledger for editing.
     auto const k = keylet::account(dstAccountID);
-    SLE::pointer sleDst = view().peek(k);
+    AccountRootEntryW sleDst(k, view());
 
     if (!sleDst)
     {
         // Create the account.
-        sleDst = std::make_shared<SLE>(k);
+        sleDst.newSle();
         sleDst->setAccountID(sfAccount, dstAccountID);
         sleDst->setFieldU32(sfSequence, view().seq());
         sleDst->setFieldAmount(sfBalance, XRPAmount(beast::kZero));
 
         if (ctx_.tx.isFlag(tfSponsorCreatedAccount))
         {
-            auto const sponsor = view().peek(keylet::account(accountID_));
+            auto sponsor = AccountRootEntryW(accountID_, view());
             if (!sponsor)
                 return tefINTERNAL;  // LCOV_EXCL_LINE
             auto const currentSponsoringAccountCount =
@@ -592,18 +595,18 @@ Payment::doApply()
             }
             sponsor->setFieldU32(sfSponsoringAccountCount, currentSponsoringAccountCount + 1);
 
-            addSponsorToLedgerEntry(sleDst, sponsor);
-            view().update(sponsor);
+            addSponsorToLedgerEntry(sleDst.mutableRawSle(), sponsor.rawSle());
+            sponsor.updateInView();
         }
 
-        view().insert(sleDst);
+        sleDst.insertIntoView();
     }
     else
     {
         // Tell the engine that we are intending to change the destination
         // account.  The source account gets always charged a fee so it's always
         // marked as modified.
-        view().update(sleDst);
+        sleDst.updateInView();
     }
 
     bool const mpTokensV2 = view().rules().enabled(featureMPTokensV2);
@@ -791,13 +794,13 @@ Payment::doApply()
 
     // Direct XRP payment.
 
-    auto const sleSrc = view().peek(keylet::account(accountID_));
+    AccountRootEntryW sleSrc(accountID_, view(), j_);
     if (!sleSrc)
         return tefINTERNAL;  // LCOV_EXCL_LINE
 
     // the number of reserves in this ledger for this account that require a
     // reserve.
-    auto const reserve = accountReserve(view(), sleSrc, j_);
+    auto const reserve = sleSrc.reserve();
 
     // In a delegated / fee sponsored payment, the fee payer is not the source account (accountID_).
     bool const accountIsPayer = ctx_.tx.getFeePayerID() == accountID_;
@@ -824,7 +827,7 @@ Payment::doApply()
     // transaction types. Note, this is not amendment-gated because all writes
     // to pseudo-account discriminator fields **are** amendment gated, hence the
     // behaviour of this check will always match the active amendments.
-    if (isPseudoAccount(sleDst))
+    if (sleDst.isPseudoAccount())
         return tecNO_PERMISSION;
 
     // The source account does have enough money.  Make sure the

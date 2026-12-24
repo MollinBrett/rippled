@@ -7,6 +7,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/CredentialHelpers.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
@@ -141,9 +142,9 @@ isAnyFrozen(
 Rate
 transferRate(ReadView const& view, MPTID const& issuanceID)
 {
-    // fee is 0-50,000 (0-50%), rate is 1,000,000,000-2,000,000,000
-    // For example, if transfer fee is 50% then 10,000 * 50,000 = 500,000
-    // which represents 50% of 1,000,000,000
+    // The fee is 0-50,000 (0-50%) and the rate is 1,000,000,000-1,500,000,000.
+    // The rate is 1,000,000,000 + 10,000 * fee. For example, a 50% fee is
+    // 50,000, so the rate is 1,000,000,000 + 500,000,000 = 1,500,000,000.
     if (auto const sle = view.read(keylet::mptokenIssuance(issuanceID));
         sle && sle->isFieldPresent(sfTransferFee))
     {
@@ -206,7 +207,7 @@ authorizeMPToken(
     std::uint32_t flags,
     std::optional<AccountID> holderID)
 {
-    auto const sleAcct = ctx.view.peek(keylet::account(account));
+    AccountRootEntryW sleAcct(account, ctx.view, journal);
     if (!sleAcct)
         return tecINTERNAL;  // LCOV_EXCL_LINE
 
@@ -231,7 +232,7 @@ authorizeMPToken(
                     keylet::ownerDir(account), (*sleMpt)[sfOwnerNode], sleMpt->key(), false))
                 return tecINTERNAL;  // LCOV_EXCL_LINE
 
-            decreaseOwnerCountForObject(ctx.view, sleAcct, sleMpt, 1, journal);
+            decreaseOwnerCountForObject(sleAcct, sleMpt, 1);
 
             ctx.view.erase(sleMpt);
             return tesSUCCESS;
@@ -242,10 +243,10 @@ authorizeMPToken(
         //      - create the MPToken object for the holder
 
         // A reserve sponsor only covers tx.Account's own objects.
-        auto const sponsorExp = getEffectiveTxReserveSponsor(ctx, sleAcct);
+        auto sponsorExp = getEffectiveTxReserveSponsor(ctx, sleAcct);
         if (!sponsorExp)
             return sponsorExp.error();  // LCOV_EXCL_LINE
-        auto const sponsorSle = *sponsorExp;
+        auto& sponsorSle = *sponsorExp;
 
         // The reserve that is required to create the MPToken. Note
         // that although the reserve increases with every item
@@ -255,10 +256,10 @@ authorizeMPToken(
         // The "free-tier" shortcut (ownerCount < 2) does not apply once a sponsor is on
         // the tx — the sponsor must always cover the reserve (via balance or prefunded
         // budget), so this check always runs for sponsored transactions.
-        if (sponsorSle || ownerCount(sleAcct, journal) >= 2)
+        if (sponsorSle || sleAcct.ownerCount() >= 2)
         {
-            if (auto const ret = checkReserve(
-                    ctx, sleAcct, priorBalance, sponsorSle, {.ownerCountDelta = 1}, journal);
+            if (auto const ret = sleAcct.checkReserve(
+                    ctx, priorBalance, sponsorPtr(sponsorSle), {.ownerCountDelta = 1});
                 !isTesSuccess(ret))
                 return ret;
         }
@@ -285,8 +286,8 @@ authorizeMPToken(
         ctx.view.insert(mptoken);
 
         // Update owner count.
-        increaseOwnerCount(ctx.view, sleAcct, sponsorSle, 1, journal);
-        addSponsorToLedgerEntry(mptoken, sponsorSle);
+        sleAcct.increaseOwnerCount(1, sponsorPtr(sponsorSle));
+        addSponsorToLedgerEntry(mptoken, rawSleOrNull(sponsorSle));
 
         return tesSUCCESS;
     }
@@ -409,13 +410,13 @@ requireAuth(
         if (depth >= kMaxAssetCheckDepth)
         {
             // LCOV_EXCL_START
-            UNREACHABLE("xrpl::MPTokenHelpers::requireAuth : reached asset check depth");
+            UNREACHABLE("xrpl::requireAuth : reached asset check depth");
             return tecINTERNAL;
             // LCOV_EXCL_STOP
         }
 
         // requireAuth is recursive if the issuer is a vault pseudo-account
-        auto const sleIssuer = view.read(keylet::account(mptIssuer));
+        auto const sleIssuer = AccountRootEntryR(mptIssuer, view);
         if (!sleIssuer)
             return tefINTERNAL;  // LCOV_EXCL_LINE
 
@@ -635,7 +636,7 @@ canTransfer(
         if (depth >= kMaxAssetCheckDepth)
         {
             // LCOV_EXCL_START
-            UNREACHABLE("xrpl::MPTokenHelpers::canTransfer : reached asset check depth");
+            UNREACHABLE("xrpl::canTransfer : reached asset check depth");
             return tecINTERNAL;
             // LCOV_EXCL_STOP
         }
@@ -681,7 +682,7 @@ canTrade(ReadView const& view, Asset const& asset, std::uint8_t depth)
                 if (depth >= kMaxAssetCheckDepth)
                 {
                     // LCOV_EXCL_START
-                    UNREACHABLE("xrpl::MPTokenHelpers::canTrade : reached asset check depth");
+                    UNREACHABLE("xrpl::canTrade : reached asset check depth");
                     return tecINTERNAL;
                     // LCOV_EXCL_STOP
                 }
@@ -975,7 +976,7 @@ createMPToken(
     ApplyView& view,
     MPTID const& mptIssuanceID,
     AccountID const& account,
-    SLE::Ref sponsorSle,
+    AccountRootEntryW const* sponsor,
     std::uint32_t const flags)
 {
     auto const mptokenKey = keylet::mptoken(mptIssuanceID, account);
@@ -992,7 +993,7 @@ createMPToken(
     (*mptoken)[sfFlags] = flags;
     (*mptoken)[sfOwnerNode] = *ownerNode;
 
-    addSponsorToLedgerEntry(mptoken, sponsorSle);
+    addSponsorToLedgerEntry(mptoken, sponsor != nullptr ? sponsor->rawSle() : SLE::ConstPointer{});
 
     view.insert(mptoken);
 
@@ -1004,7 +1005,7 @@ checkCreateMPT(
     xrpl::ApplyView& view,
     xrpl::MPTIssue const& mptIssue,
     xrpl::AccountID const& holder,
-    SLE::Ref sponsorSle,
+    AccountRootEntryW* sponsor,
     std::uint32_t flags,
     beast::Journal j)
 {
@@ -1015,18 +1016,18 @@ checkCreateMPT(
     auto const mptokenID = keylet::mptoken(mptIssuanceID.key, holder);
     if (!view.exists(mptokenID))
     {
-        if (auto const err = createMPToken(view, mptIssue.getMptID(), holder, sponsorSle, flags);
+        if (auto const err = createMPToken(view, mptIssue.getMptID(), holder, sponsor, flags);
             !isTesSuccess(err))
         {
             return err;
         }
-        auto const sleAcct = view.peek(keylet::account(holder));
+        AccountRootEntryW sleAcct(holder, view, j);
         if (!sleAcct)
         {
             return tecINTERNAL;
         }
 
-        increaseOwnerCount(view, sleAcct, sponsorSle, 1, j);
+        sleAcct.increaseOwnerCount(1, sponsor);
     }
     return tesSUCCESS;
 }
@@ -1038,7 +1039,7 @@ checkCreateMPT(
     xrpl::AccountID const& holder,
     beast::Journal j)
 {
-    return checkCreateMPT(view, mptIssue, holder, {}, 0, j);
+    return checkCreateMPT(view, mptIssue, holder, nullptr, 0, j);
 }
 
 std::int64_t

@@ -7,6 +7,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/PaymentSandbox.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/CheckEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/MPTokenHelpers.h>
@@ -35,7 +36,6 @@
 #include <xrpl/tx/paths/detail/Steps.h>
 
 #include <algorithm>
-#include <memory>
 #include <optional>
 
 namespace xrpl {
@@ -63,8 +63,8 @@ CheckCash::preflight(PreflightContext const& ctx)
 
     if (static_cast<bool>(optAmount) == static_cast<bool>(optDeliverMin))
     {
-        JLOG(ctx.j.warn()) << "Malformed transaction: "
-                              "does not specify exactly one of Amount and DeliverMin.";
+        JLOG(ctx.j.debug()) << "Malformed transaction: "
+                               "does not specify exactly one of Amount and DeliverMin.";
         return temMALFORMED;
     }
 
@@ -72,13 +72,13 @@ CheckCash::preflight(PreflightContext const& ctx)
     STAmount const value{optAmount ? *optAmount : *optDeliverMin};
     if (!isLegalNet(value) || value.signum() <= 0)
     {
-        JLOG(ctx.j.warn()) << "Malformed transaction: bad amount: " << value.getFullText();
+        JLOG(ctx.j.debug()) << "Malformed transaction: bad amount: " << value.getFullText();
         return temBAD_AMOUNT;
     }
 
     if (badAsset() == value.asset())
     {
-        JLOG(ctx.j.warn()) << "Malformed transaction: Bad currency.";
+        JLOG(ctx.j.debug()) << "Malformed transaction: Bad currency.";
         return temBAD_CURRENCY;
     }
 
@@ -91,7 +91,7 @@ CheckCash::preclaim(PreclaimContext const& ctx)
     CheckEntryR const sleCheck(ctx.tx[sfCheckID], ctx.view);
     if (!sleCheck)
     {
-        JLOG(ctx.j.warn()) << "Check does not exist.";
+        JLOG(ctx.j.debug()) << "Check does not exist.";
         return tecNO_ENTRY;
     }
 
@@ -99,7 +99,7 @@ CheckCash::preclaim(PreclaimContext const& ctx)
     AccountID const dstId = sleCheck->at(sfDestination);
     if (ctx.tx[sfAccount] != dstId)
     {
-        JLOG(ctx.j.warn()) << "Cashing a check with wrong Destination.";
+        JLOG(ctx.j.debug()) << "Cashing a check with wrong Destination.";
         return tecNO_PERMISSION;
     }
     AccountID const srcId = sleCheck->at(sfAccount);
@@ -113,12 +113,12 @@ CheckCash::preclaim(PreclaimContext const& ctx)
         // LCOV_EXCL_STOP
     }
     {
-        auto const sleSrc = ctx.view.read(keylet::account(srcId));
-        auto const sleDst = ctx.view.read(keylet::account(dstId));
+        auto const sleSrc = AccountRootEntryR(srcId, ctx.view);
+        AccountRootEntryR const sleDst(dstId, ctx.view);
         if (!sleSrc || !sleDst)
         {
             // If the check exists this should never occur.
-            JLOG(ctx.j.warn()) << "Malformed transaction: source or destination not in ledger";
+            JLOG(ctx.j.debug()) << "Malformed transaction: source or destination not in ledger";
             return tecNO_ENTRY;
         }
 
@@ -126,14 +126,14 @@ CheckCash::preclaim(PreclaimContext const& ctx)
         {
             // The tag is basically account-specific information we don't
             // understand, but we can require someone to fill it in.
-            JLOG(ctx.j.warn()) << "Malformed transaction: DestinationTag required in check.";
+            JLOG(ctx.j.debug()) << "Malformed transaction: DestinationTag required in check.";
             return tecDST_TAG_NEEDED;
         }
     }
 
     if (hasExpired(ctx.view, sleCheck->at(~sfExpiration)))
     {
-        JLOG(ctx.j.warn()) << "Cashing a check that has already expired.";
+        JLOG(ctx.j.debug()) << "Cashing a check that has already expired.";
         return tecEXPIRED;
     }
 
@@ -155,18 +155,18 @@ CheckCash::preclaim(PreclaimContext const& ctx)
 
         if (!equalTokens(value.asset(), sendMax.asset()))
         {
-            JLOG(ctx.j.warn()) << "Check cash does not match check currency.";
+            JLOG(ctx.j.debug()) << "Check cash does not match check currency.";
             return temMALFORMED;
         }
         AccountID const issuerId{value.getIssuer()};
         if (issuerId != sendMax.getIssuer())
         {
-            JLOG(ctx.j.warn()) << "Check cash does not match check issuer.";
+            JLOG(ctx.j.debug()) << "Check cash does not match check issuer.";
             return temMALFORMED;
         }
         if (value > sendMax)
         {
-            JLOG(ctx.j.warn()) << "Check cashed for more than check sendMax.";
+            JLOG(ctx.j.debug()) << "Check cashed for more than check sendMax.";
             return tecPATH_PARTIAL;
         }
 
@@ -192,7 +192,7 @@ CheckCash::preclaim(PreclaimContext const& ctx)
 
             if (value > availableFunds)
             {
-                JLOG(ctx.j.warn()) << "Check cashed for more than owner's balance.";
+                JLOG(ctx.j.debug()) << "Check cashed for more than owner's balance.";
                 return tecPATH_PARTIAL;
             }
         }
@@ -206,12 +206,12 @@ CheckCash::preclaim(PreclaimContext const& ctx)
                     auto const sleTrustLine =
                         ctx.view.read(keylet::trustLine(dstId, issuerId, currency));
 
-                    auto const sleIssuer = ctx.view.read(keylet::account(issuerId));
+                    auto const sleIssuer = AccountRootEntryR(issuerId, ctx.view);
                     if (!sleIssuer)
                     {
-                        JLOG(ctx.j.warn()) << "Can't receive IOUs from "
-                                              "non-existent issuer: "
-                                           << to_string(issuerId);
+                        JLOG(ctx.j.debug()) << "Can't receive IOUs from "
+                                               "non-existent issuer: "
+                                            << to_string(issuerId);
                         return tecNO_ISSUER;
                     }
 
@@ -236,8 +236,8 @@ CheckCash::preclaim(PreclaimContext const& ctx)
 
                         if (!isAuthorized)
                         {
-                            JLOG(ctx.j.warn()) << "Can't receive IOUs from "
-                                                  "issuer without auth.";
+                            JLOG(ctx.j.debug()) << "Can't receive IOUs from "
+                                                   "issuer without auth.";
                             return tecNO_AUTH;
                         }
                     }
@@ -251,39 +251,39 @@ CheckCash::preclaim(PreclaimContext const& ctx)
                     // not be frozen.
                     if (isFrozen(ctx.view, dstId, currency, issuerId))
                     {
-                        JLOG(ctx.j.warn()) << "Cashing a check to a frozen trustline.";
+                        JLOG(ctx.j.debug()) << "Cashing a check to a frozen trustline.";
                         return tecFROZEN;
                     }
 
                     return tesSUCCESS;
                 },
                 [&](MPTIssue const& issue) -> TER {
-                    auto const sleIssuer = ctx.view.read(keylet::account(issuerId));
+                    auto const sleIssuer = AccountRootEntryR(issuerId, ctx.view);
                     if (!sleIssuer)
                     {
-                        JLOG(ctx.j.warn()) << "Can't receive MPTs from "
-                                              "non-existent issuer: "
-                                           << to_string(issuerId);
+                        JLOG(ctx.j.debug()) << "Can't receive MPTs from "
+                                               "non-existent issuer: "
+                                            << to_string(issuerId);
                         return tecNO_ISSUER;
                     }
 
                     if (auto const err = requireAuth(ctx.view, issue, dstId, AuthType::WeakAuth);
                         !isTesSuccess(err))
                     {
-                        JLOG(ctx.j.warn()) << "Cashing a check to a MPT requiring auth.";
+                        JLOG(ctx.j.debug()) << "Cashing a check to a MPT requiring auth.";
                         return err;
                     }
 
                     if (isFrozen(ctx.view, dstId, issue))
                     {
-                        JLOG(ctx.j.warn()) << "Cashing a check to a frozen MPT.";
+                        JLOG(ctx.j.debug()) << "Cashing a check to a frozen MPT.";
                         return tecLOCKED;
                     }
 
                     if (auto const err = canTransfer(ctx.view, issue, srcId, dstId);
                         !isTesSuccess(err))
                     {
-                        JLOG(ctx.j.warn()) << "MPT transfer is disabled.";
+                        JLOG(ctx.j.debug()) << "MPT transfer is disabled.";
                         return err;
                     }
 
@@ -301,9 +301,8 @@ CheckCash::doApply()
     // directly on a View.
     PaymentSandbox psb(&ctx_.view());
 
-    std::optional<CheckEntryW> sleCheck;
-    sleCheck.emplace(ctx_.tx[sfCheckID], psb, j_);
-    if (!*sleCheck)
+    CheckEntryW sleCheck(ctx_.tx[sfCheckID], psb, j_);
+    if (!sleCheck)
     {
         // LCOV_EXCL_START
         JLOG(j_.fatal()) << "Precheck did not verify check's existence.";
@@ -311,7 +310,7 @@ CheckCash::doApply()
         // LCOV_EXCL_STOP
     }
 
-    AccountID const srcId{(*sleCheck)->getAccountID(sfAccount)};
+    AccountID const srcId{sleCheck->getAccountID(sfAccount)};
     if (!psb.exists(keylet::account(srcId)) || !psb.exists(keylet::account(accountID_)))
     {
         // LCOV_EXCL_START
@@ -320,7 +319,7 @@ CheckCash::doApply()
         // LCOV_EXCL_STOP
     }
 
-    auto const sponsorCheckSle = getLedgerEntryReserveSponsor(psb, sleCheck->rawSle());
+    auto const sponsorCheckSle = getLedgerEntryReserveSponsor(psb, sleCheck.rawSle(), j_);
 
     // Preclaim already checked that source has at least the requested
     // funds.
@@ -337,7 +336,7 @@ CheckCash::doApply()
 
     if (srcId != accountID_)
     {
-        STAmount const sendMax = (*sleCheck)->at(sfSendMax);
+        STAmount const sendMax = sleCheck->at(sfSendMax);
 
         // Flow() doesn't do XRP to XRP transfers.
         if (sendMax.native())
@@ -413,29 +412,27 @@ CheckCash::doApply()
             };
 
             auto applyViewContext = ApplyViewContext({.view = psb, .tx = ctx_.tx});
-            auto const sponsorSle = getTxReserveSponsor(applyViewContext);
+            auto sponsorSle = getTxReserveSponsor(applyViewContext, j_);
             if (!sponsorSle)
                 return sponsorSle.error();  // LCOV_EXCL_LINE
 
             // Check reserve. Return destination account SLE if enough reserve,
             // otherwise return nullptr.
-            auto checkDstReserve = [&] -> SLE::pointer {
-                auto sleDst = psb.peek(keylet::account(accountID_));
+            auto checkDstReserve = [&] -> std::optional<AccountRootEntryW> {
+                AccountRootEntryW sleDst(accountID_, psb, j_);
 
                 // Can the account cover the trust line's or MPT reserve?
-                if (auto const ret = checkReserve(
+                if (auto const ret = sleDst.checkReserve(
                         applyViewContext,
-                        sleDst,
                         preFeeBalance_,
-                        *sponsorSle,
-                        {.ownerCountDelta = 1},
-                        j_);
+                        sponsorPtr(*sponsorSle),
+                        {.ownerCountDelta = 1});
                     !isTesSuccess(ret))
                 {
                     JLOG(j_.trace()) << "Trust line does not exist. "
                                         "Insufficient reserve to create line.";
 
-                    return nullptr;
+                    return std::nullopt;
                 }
                 return sleDst;
             };
@@ -470,8 +467,8 @@ CheckCash::doApply()
                         //     a. this (destination) account and
                         //     b. issuing account (not sending account).
 
-                        auto const sleDst = checkDstReserve();
-                        if (sleDst == nullptr)
+                        auto sleDst = checkDstReserve();
+                        if (!sleDst)
                             return tecNO_LINE_INSUF_RESERVE;
 
                         Currency const& currency = issue.currency;
@@ -479,28 +476,28 @@ CheckCash::doApply()
                         initialBalance.get<Issue>().account = noAccount();
 
                         if (TER const ter = trustCreate(
-                                psb,                                // payment sandbox
-                                destLow,                            // is dest low?
-                                deliverIssuer,                      // source
-                                accountID_,                         // destination
-                                trustLineKey->key,                  // ledger index
-                                sleDst,                             // Account to add to
-                                false,                              // authorize account
-                                !sleDst->isFlag(lsfDefaultRipple),  //
-                                false,                              // freeze trust line
-                                false,                              // deep freeze trust line
-                                initialBalance,                     // zero initial balance
-                                Issue(currency, accountID_),        // limit of zero
-                                0,                                  // quality in
-                                0,                                  // quality out
-                                *sponsorSle,                        // sponsor
-                                viewJ);                             // journal
+                                psb,                                   // payment sandbox
+                                destLow,                               // is dest low?
+                                deliverIssuer,                         // source
+                                accountID_,                            // destination
+                                trustLineKey->key,                     // ledger index
+                                *sleDst,                               // Account to add to
+                                false,                                 // authorize account
+                                !(*sleDst)->isFlag(lsfDefaultRipple),  //
+                                false,                                 // freeze trust line
+                                false,                                 // deep freeze trust line
+                                initialBalance,                        // zero initial balance
+                                Issue(currency, accountID_),           // limit of zero
+                                0,                                     // quality in
+                                0,                                     // quality out
+                                sponsorPtr(*sponsorSle),               // sponsor
+                                viewJ);                                // journal
                             !isTesSuccess(ter))
                         {
                             return ter;
                         }
 
-                        psb.update(sleDst);
+                        sleDst->updateInView();
 
                         // Note that we _don't_ need to be careful about
                         // destroying the trust line if the check cashing
@@ -536,12 +533,11 @@ CheckCash::doApply()
                         auto const mptokenKey = keylet::mptoken(mptID, accountID_);
                         if (!psb.exists(mptokenKey))
                         {
-                            auto const sleDst = checkDstReserve();
-                            if (sleDst == nullptr)
+                            if (!checkDstReserve())
                                 return tecINSUFFICIENT_RESERVE;
 
-                            if (auto const err =
-                                    checkCreateMPT(psb, mptID, accountID_, *sponsorSle, 0, j_);
+                            if (auto const err = checkCreateMPT(
+                                    psb, mptID, accountID_, sponsorPtr(*sponsorSle), 0, j_);
                                 !isTesSuccess(err))
                             {
                                 return err;
@@ -576,13 +572,13 @@ CheckCash::doApply()
                 true,                              // owner pays transfer fee
                 OfferCrossing::No,
                 std::nullopt,
-                (*sleCheck)->getFieldAmount(sfSendMax),
+                sleCheck->getFieldAmount(sfSendMax),
                 std::nullopt,  // check does not support domain
                 viewJ);
 
             if (!isTesSuccess(result.result()))
             {
-                JLOG(ctx_.journal.warn()) << "flow failed when cashing check.";
+                JLOG(ctx_.journal.debug()) << "flow failed when cashing check.";
                 return result.result();
             }
 
@@ -591,7 +587,7 @@ CheckCash::doApply()
             {
                 if (result.actualAmountOut < *optDeliverMin)
                 {
-                    JLOG(ctx_.journal.warn()) << "flow did not produce DeliverMin.";
+                    JLOG(ctx_.journal.debug()) << "flow did not produce DeliverMin.";
                     return tecPATH_PARTIAL;
                 }
                 ctx_.deliver(result.actualAmountOut);
@@ -601,7 +597,7 @@ CheckCash::doApply()
             // for DeliverMin.
             ctx_.deliver(result.actualAmountOut);
 
-            sleCheck.emplace(ctx_.tx[sfCheckID], psb, j_);
+            sleCheck = CheckEntryW(ctx_.tx[sfCheckID], psb, j_);
         }
     }
 
@@ -609,10 +605,7 @@ CheckCash::doApply()
     // check link from destination directory.
     if (srcId != accountID_ &&
         !psb.dirRemove(
-            keylet::ownerDir(accountID_),
-            (*sleCheck)->at(sfDestinationNode),
-            (*sleCheck)->key(),
-            true))
+            keylet::ownerDir(accountID_), sleCheck->at(sfDestinationNode), sleCheck->key(), true))
     {
         // LCOV_EXCL_START
         JLOG(j_.fatal()) << "Unable to delete check from destination.";
@@ -621,8 +614,7 @@ CheckCash::doApply()
     }
 
     // Remove check from check owner's directory.
-    if (!psb.dirRemove(
-            keylet::ownerDir(srcId), (*sleCheck)->at(sfOwnerNode), (*sleCheck)->key(), true))
+    if (!psb.dirRemove(keylet::ownerDir(srcId), sleCheck->at(sfOwnerNode), sleCheck->key(), true))
     {
         // LCOV_EXCL_START
         JLOG(j_.fatal()) << "Unable to delete check from owner.";
@@ -631,10 +623,9 @@ CheckCash::doApply()
     }
 
     // If we succeeded, update the check owner's reserve.
-    decreaseOwnerCountForObject(psb, srcId, sleCheck->mutableRawSle(), 1, viewJ);
+    decreaseOwnerCountForObject(psb, srcId, sleCheck.mutableRawSle(), 1, viewJ);
 
-    // Remove check from ledger.
-    sleCheck->erase();
+    sleCheck.eraseFromView();
 
     psb.apply(ctx_.rawView());
     return tesSUCCESS;

@@ -3071,11 +3071,16 @@ class DirectedOfferBids_test : public beast::unit_test::Suite
         }
     }
 
-    // Proves a bid and its take do not trip the freeze invariant when the
-    // sold and payment IOUs share a currency code and the buyer has frozen
-    // its own side: the two legs of a bid settle in different transactions,
-    // so the currency never passes through the buyer in one. A purchase at
-    // the tier price in the same state is refused, as documented.
+    // Proves a bid and its take settle when the sold and payment IOUs share
+    // a currency code and the buyer has frozen its own side: the two legs of
+    // a bid settle in different transactions, so the currency never passes
+    // through the buyer in one. A purchase at the tier price in the same
+    // state is refused with tecFROZEN, as documented. That refusal is
+    // deliberately broader than the freeze invariant needs: two third
+    // parties issue the IOUs here and the buyer only holds them, and since
+    // fixCleanup3_5_0 the invariant applies an account's own freeze flags
+    // only when the account has an issuer's side of one of the lines that
+    // moved (testSameCurrencyFreezeInvariant in DirectedOfferControls_test).
     void
     testSameCurrencyOwnFreeze(FeatureBitset features)
     {

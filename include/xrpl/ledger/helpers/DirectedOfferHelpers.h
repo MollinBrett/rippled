@@ -3,6 +3,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Asset.h>
 #include <xrpl/protocol/Rules.h>
@@ -110,11 +111,13 @@ checkDirectedOfferQuantity(SLE const& offer, STAmount const& quantity, beast::Jo
 
 /**
  * Whether @p account can be paid @p asset without creating a holding: it is
- * the issuer or already holds the asset, is authorized for it, and is not
- * frozen or locked in it.
+ * the issuer or already holds the asset, is authorized for it (for an AMM's
+ * LPToken, for both of the pool's assets), and is not frozen or locked in it.
  *
  * @return tecNO_LINE or tecOBJECT_NOT_FOUND if the trust line, MPToken or MPT
- *         issuance is missing; the authorization or freeze result otherwise.
+ *         issuance is missing; for an LPToken, tecNO_AUTH, tecNO_LINE or
+ *         tecNO_ISSUER if the account is not authorized for a pool asset; the
+ *         authorization or freeze result otherwise.
  */
 [[nodiscard]] TER
 checkDirectedOfferHolder(
@@ -180,14 +183,14 @@ checkDirectedOfferRefund(
  * account above its own reserve.
  *
  * @param ctx The apply view and transaction.
- * @param sleOwner The account root of the entry's owner.
+ * @param owner The account root of the entry's owner.
  * @param amount The amount about to be locked.
  * @param j Journal for logging.
  */
 [[nodiscard]] TER
 checkDirectedOfferLockReserve(
     ApplyViewContext ctx,
-    SLE::ConstRef sleOwner,
+    AccountRootEntryW const& owner,
     STAmount const& amount,
     beast::Journal j);
 
@@ -198,10 +201,10 @@ checkDirectedOfferLockReserve(
  * Records the issuer's transfer rate on the entry, links a locked IOU from its
  * issuer's directory as token escrow does, and moves the funds. The caller
  * has already set sfAmount, inserted the entry and linked it from the owner's
- * directory, and updates @p sleOwner afterwards.
+ * directory, and updates @p owner afterwards.
  *
  * @param view The apply view.
- * @param sleOwner The account root of the entry's owner.
+ * @param owner The account root of the entry's owner.
  * @param entry The entry holding the lock.
  * @param amount The amount to lock.
  * @param destination The account the entry is also linked from; a locked IOU
@@ -211,7 +214,7 @@ checkDirectedOfferLockReserve(
 [[nodiscard]] TER
 lockDirectedOfferAmount(
     ApplyView& view,
-    SLE::Ref sleOwner,
+    AccountRootEntryW& owner,
     SLE::Ref entry,
     STAmount const& amount,
     AccountID const& destination,

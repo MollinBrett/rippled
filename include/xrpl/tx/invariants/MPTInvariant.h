@@ -146,8 +146,10 @@ public:
 /**
  * @brief Invariants: Confidential MPToken consistency
  *
- * - Convert/ConvertBack symmetry:
- * Regular MPToken balance change (±X) == COA (Confidential Outstanding Amount) change (∓X)
+ * - Token conservation:
+ * Whenever COA (Confidential Outstanding Amount) changes, the change in MPTAmount plus the
+ * change in COA must equal the change in OutstandingAmount, and with fixCleanup3_6_0,
+ * OutstandingAmount must not increase.
  * - Cannot delete MPToken with non-zero confidential state:
  * Cannot delete if any of sfConfidentialBalanceSpending, sfConfidentialBalanceInbox,
  * sfIssuerEncryptedBalance or sfAuditorEncryptedBalance is present, and the issuance's
@@ -172,7 +174,7 @@ class ValidConfidentialMPToken
         std::int64_t mptAmountDelta = 0;
         std::int64_t coaDelta = 0;
         std::int64_t outstandingDelta = 0;
-        SLE::const_pointer issuance;
+        SLE::ConstPointer issuance;
         bool deletedWithEncrypted = false;
         // True when an erased MPToken had a non-zero pre-tx public balance.
         bool deletedWithBalanceBefore = false;

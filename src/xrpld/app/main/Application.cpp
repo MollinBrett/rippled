@@ -70,6 +70,7 @@
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/AmendmentTable.h>
 #include <xrpl/ledger/Ledger.h>
+#include <xrpl/ledger/LedgerTiming.h>
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/PendingSaves.h>
 #include <xrpl/ledger/entries/FeeSettingsEntry.h>
@@ -113,8 +114,6 @@
 #include <boost/system/detail/errc.hpp>
 #include <boost/system/detail/error_code.hpp>
 #include <boost/system/system_error.hpp>
-
-#include <date/date.h>
 
 #include <algorithm>
 #include <atomic>
@@ -401,7 +400,6 @@ public:
 
         // VFALCO NOTE must come before NetworkOPs to prevent a crash due
         //             to dependencies in the destructor.
-        //
         , inboundLedgers_(makeInboundLedgers(*this, stopwatch(), collectorManager_->collector()))
         , inboundTransactions_(makeInboundTransactions(
               *this,
@@ -459,7 +457,11 @@ public:
         , feeTrack_(std::make_unique<LoadFeeTrack>(logs_->journal("LoadManager")))
         , hashRouter_(std::make_unique<HashRouter>(setupHashRouter(*config_), stopwatch()))
         , validations_(ValidationParms(), stopwatch(), *this, logs_->journal("Validations"))
-        , loadManager_(makeLoadManager(*this, logs_->journal("LoadManager")))
+        , loadManager_(makeLoadManager(
+              *this,
+              logs_->journal("LoadManager"),
+              stopwatch(),
+              LoadManager::kTickInterval))
         , txQ_(std::make_unique<TxQ>(setupTxQ(*config_), logs_->journal("TxQ")))
         , sweepTimer_(getIoContext())
         , entropyTimer_(getIoContext())
@@ -802,7 +804,7 @@ public:
     Overlay&
     getOverlay() override
     {
-        XRPL_ASSERT(overlay_, "xrpl::ApplicationImp::overlay : non-null overlay");
+        XRPL_ASSERT(overlay_, "xrpl::ApplicationImp::getOverlay : non-null overlay");
         return *overlay_;  // NOLINT(bugprone-unchecked-optional-access) assert above
     }
 
@@ -1402,6 +1404,7 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         try
         {
             auto logStream = beast::LogStream{journal_.error()};
+            checkDisabledPublicRpcs(*config_, logStream);
             auto setup = setupServerHandler(*config_, logStream);
             setup.makeContexts();
             serverHandler_->setup(setup, journal_);
@@ -1430,7 +1433,6 @@ ApplicationImp::setup(boost::program_options::variables_map const& cmdline)
         }
 
         // VFALCO NOTE the state timer resets the deadlock detector.
-        //
         networkOPs_->setStateTimer();
     }
     else
@@ -1541,7 +1543,6 @@ ApplicationImp::run()
         // VFALCO NOTE This seems unnecessary. If we properly refactor the load
         //             manager then the stall detector can just always be
         //             "armed"
-        //
         getLoadManager().activateStallDetector();
     }
 
@@ -1602,7 +1603,7 @@ ApplicationImp::run()
     });
 
     publisherManifests_->save(getWalletDB(), "PublisherManifests", [this](PublicKey const& pubKey) {
-        return getValidators().trustedPublisher(pubKey);
+        return getValidators().isConfiguredPublisher(pubKey);
     });
 
     // The order of these stop calls is delicate.
@@ -1819,14 +1820,21 @@ ApplicationImp::loadLedgerFromFile(std::string const& name)
 
             if (ledger.get().isMember("close_time"))
             {
-                using Tp = NetClock::time_point;
+                using Tp = NetClock::TimePoint;
                 using D = Tp::duration;
                 closeTime = Tp{D{ledger.get()["close_time"].asUInt()}};
             }
-            if (ledger.get().isMember("close_time_resolution"))
+            if (ledger.get().isMember(jss::close_time_resolution))
             {
                 using namespace std::chrono;
-                closeTimeResolution = seconds{ledger.get()["close_time_resolution"].asUInt()};
+                auto const res = seconds{ledger.get()[jss::close_time_resolution].asUInt()};
+                if (!isValidTimeResolution(res))
+                {
+                    JLOG(journal_.fatal())
+                        << "Ledger file has an invalid close_time_resolution: " << res.count();
+                    return nullptr;
+                }
+                closeTimeResolution = res;
             }
             if (ledger.get().isMember("close_time_estimated"))
             {
@@ -2016,25 +2024,28 @@ ApplicationImp::loadOldLedger(
                 }
             }
         }
-        using namespace std::chrono_literals;
-        using namespace date;
-        static constexpr NetClock::time_point kLedgerWarnTimePoint{
-            sys_days{January / 1 / 2018} - sys_days{January / 1 / 2000}};
+        // Ledgers before 2018 were closed under rules this version no longer
+        // implements; replaying them will not reproduce the original results.
+        static constexpr std::chrono::year_month_day kLedgerWarnDate{
+            std::chrono::year{2018}, std::chrono::January, std::chrono::day{1}};
+        static constexpr NetClock::TimePoint kLedgerWarnTimePoint =
+            NetClock::from_sys(std::chrono::sys_seconds{std::chrono::sys_days{kLedgerWarnDate}});
         if (loadLedger->header().closeTime < kLedgerWarnTimePoint)
         {
             JLOG(journal_.fatal()) << "\n\n***  WARNING   ***\n"
                                       "You are replaying a ledger from before "
-                                   << to_string(kLedgerWarnTimePoint)
-                                   << " UTC.\n"
+                                   << kLedgerWarnDate
+                                   << ".\n"
                                       "This replay will not handle your ledger as it was "
-                                      "originally "
-                                      "handled.\nConsider running an earlier version of xrpld "
-                                      "to "
-                                      "get the older rules.\n*** CONTINUING ***\n";
+                                      "originally handled.\n"
+                                      "Consider running an earlier version of xrpld to get "
+                                      "the older rules.\n"
+                                      "*** CONTINUING ***\n";
         }
 
         JLOG(journal_.info()) << "Loading ledger " << loadLedger->header().hash
-                              << " seq:" << loadLedger->header().seq;
+                              << ", seq: " << loadLedger->header().seq
+                              << ", closed: " << to_string(loadLedger->header().closeTime);
 
         if (loadLedger->header().accountHash.isZero())
         {

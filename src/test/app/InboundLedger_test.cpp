@@ -8,6 +8,7 @@
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/unit_test/suite.h>
+#include <xrpl/core/JobQueue.h>
 #include <xrpl/ledger/Ledger.h>
 #include <xrpl/nodestore/NodeObject.h>
 #include <xrpl/protocol/HashPrefix.h>
@@ -526,7 +527,7 @@ struct InboundLedger_test : public beast::unit_test::Suite
         BEAST_EXPECT(!acquire->getJson(0)[jss::have_header].asBool());
 
         auto const peer = std::make_shared<ChargeRecordingPeer>();
-        BEAST_EXPECT(acquire->gotData(peer, headerPacket(header)));
+        BEAST_EXPECT(acquire->gotData(peer, headerPacket(header), true));
         acquire->runData();
 
         // Failed, not complete, and the header is dropped, as tryDB() leaves one.
@@ -561,7 +562,7 @@ struct InboundLedger_test : public beast::unit_test::Suite
         auto const acquire = startPeerAcquire(env, header);
 
         auto const peer = std::make_shared<ChargeRecordingPeer>();
-        BEAST_EXPECT(acquire->gotData(peer, headerPacket(header)));
+        BEAST_EXPECT(acquire->gotData(peer, headerPacket(header), true));
         acquire->runData();
 
         // The header is taken, the empty transaction map counts as fetched, and the state map is
@@ -582,11 +583,12 @@ struct InboundLedger_test : public beast::unit_test::Suite
                 {{SHAMapNodeID{}, chain.nodeAt(0)}},
                 protocol::liAS_NODE,
                 header.hash,
-                header.seq)));
+                header.seq),
+            true));
         BEAST_EXPECT(!acquire->gotData(
             peer,
-            packetFor(
-                chain, chain.nodesBelowRoot(), protocol::liAS_NODE, header.hash, header.seq)));
+            packetFor(chain, chain.nodesBelowRoot(), protocol::liAS_NODE, header.hash, header.seq),
+            true));
         acquire->runData();
 
         BEAST_EXPECT(acquire->isComplete());

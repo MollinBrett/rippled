@@ -9,11 +9,11 @@
 #include <xrpl/ledger/PaymentSandbox.h>
 #include <xrpl/ledger/Sandbox.h>
 #include <xrpl/ledger/View.h>
-#include <xrpl/ledger/helpers/AccountRootHelpers.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
+#include <xrpl/ledger/entries/OfferEntry.h>
 #include <xrpl/ledger/helpers/CredentialHelpers.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
 #include <xrpl/ledger/helpers/MPTokenHelpers.h>
-#include <xrpl/ledger/helpers/OfferHelpers.h>
 #include <xrpl/ledger/helpers/PermissionedDEXHelpers.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/AccountID.h>
@@ -49,7 +49,6 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -183,7 +182,7 @@ OfferCreate::preclaim(PreclaimContext const& ctx)
 
     auto const cancelSequence = ctx.tx[~sfOfferSequence];
 
-    auto const sleCreator = ctx.view.read(keylet::account(id));
+    auto const sleCreator = AccountRootEntryR(id, ctx.view);
     if (!sleCreator)
         return terNO_ACCOUNT;
 
@@ -290,7 +289,7 @@ OfferCreate::checkAcceptAsset(
     // Only valid for custom currencies
     XRPL_ASSERT(!isXRP(asset), "xrpl::OfferCreate::checkAcceptAsset : input is not XRP");
 
-    auto const issuerAccount = view.read(keylet::account(asset.getIssuer()));
+    auto const issuerAccount = AccountRootEntryR(asset.getIssuer(), view);
 
     if (!issuerAccount)
     {
@@ -345,6 +344,24 @@ OfferCreate::checkAcceptAsset(
                                        "issuer without auth.";
 
                     return ((flags & TapRetry) != 0u) ? TER{terNO_AUTH} : TER{tecNO_AUTH};
+                }
+            }
+
+            if (view.rules().enabled(fixCleanup3_5_0) && issuerAccount->isFieldPresent(sfAMMID))
+            {
+                if (auto const ter = checkLPTokenAuthorization(view, id, issue); !isTesSuccess(ter))
+                {
+                    JLOG(j.debug()) << "delay: can't acquire an LPToken without "
+                                       "authorization for the AMM's assets.";
+
+                    if ((flags & TapRetry) != 0u)
+                    {
+                        if (ter == tecNO_LINE)
+                            return TER{terNO_LINE};
+                        if (ter == tecNO_AUTH)
+                            return TER{terNO_AUTH};
+                    }
+                    return ter;
                 }
             }
 
@@ -418,6 +435,9 @@ OfferCreate::flowCross(
         // Payment flow code compares quality after the transfer rate is
         // included, so the threshold is computed from the grossed-up input.
         STAmount thresholdIn = sendMax;
+        // Set when the grossed-up input is not representable but the
+        // fee-adjusted price is.
+        std::optional<Quality> feeAdjustedThreshold;
         if (!sendMax.native() && (accountID_ != sendMax.getIssuer()))
         {
             gatewayXferRate = transferRate(psb, sendMax);
@@ -431,35 +451,70 @@ OfferCreate::flowCross(
                 }
                 catch (std::overflow_error const&)
                 {
-                    // Only an MPT amount can overflow here (IOU rescales and
-                    // XRP has no transfer rate), and MPT offers require
-                    // featureMPTokensV2 at preflight, so this legacy re-throw
-                    // is unreachable in practice.
-                    // LCOV_EXCL_START
-                    if (!takerAmount.in.holds<MPTIssue>() ||
-                        !psb.rules().enabled(featureMPTokensV2))
-                        throw;
-                    // LCOV_EXCL_STOP
-
-                    // The grossed-up MPT amount exceeds 2^63-1. The taker can't
-                    // send more than its balance anyway. The threshold only
-                    // needs the ratio, so compute it as an IOU, which can't
-                    // overflow.
-                    sendMax = inStartBalance;
-                    thresholdIn = multiplyRound(
-                        STAmount{noIssue(), takerAmount.in.mantissa()},
-                        gatewayXferRate,
-                        noIssue(),
-                        true);
+                    // The grossed-up amount is not representable: an MPT
+                    // amount above 2^63-1, or an IOU amount at the limit of
+                    // the representable range. The taker can't send more than
+                    // its balance anyway. The threshold only needs the ratio.
+                    // Legacy behavior: the exception escapes and the
+                    // transaction fails with tecINTERNAL.
+                    if (takerAmount.in.holds<MPTIssue>())
+                    {
+                        if (!psb.rules().enabled(featureMPTokensV2))
+                            throw;
+                        // Compute the ratio as an IOU, which can't overflow.
+                        sendMax = inStartBalance;
+                        thresholdIn = multiplyRound(
+                            STAmount{noIssue(), takerAmount.in.mantissa()},
+                            gatewayXferRate,
+                            noIssue(),
+                            true);
+                    }
+                    else
+                    {
+                        if (!psb.rules().enabled(fixCleanup3_5_0))
+                            throw;
+                        sendMax = inStartBalance;
+                        // The grossed-up amount does not fit, but the
+                        // fee-adjusted price usually does: compose the
+                        // taker's own quality with the transfer rate, as
+                        // BookStep does for offers. If that overflows too,
+                        // or the taker's own price is not representable
+                        // either (getRate() returns zero), the threshold
+                        // stays at the taker's own price, as it is without
+                        // a transfer fee. It is stricter than the
+                        // fee-adjusted one, so the taker crosses no offer
+                        // worse than its own price.
+                        feeAdjustedThreshold = [&] -> std::optional<Quality> {
+                            Quality const ownQuality{takerAmount.out, takerAmount.in};
+                            if (ownQuality.rate() == beast::kZero)
+                                return std::nullopt;
+                            try
+                            {
+                                Quality const feeQ{getRate(
+                                    STAmount(QUALITY_ONE), STAmount(gatewayXferRate.value))};
+                                return composedQuality(feeQ, ownQuality);
+                            }
+                            catch (std::overflow_error const&)
+                            {
+                                return std::nullopt;
+                            }
+                        }();
+                    }
                 }
             }
         }
 
-        Quality threshold{takerAmount.out, thresholdIn};
+        Quality threshold = feeAdjustedThreshold.has_value()
+            ? *feeAdjustedThreshold
+            : Quality{takerAmount.out, thresholdIn};
 
         // If we're creating a passive offer adjust the threshold so we only
-        // cross offers that have a better quality than this one.
-        if (ctx_.tx.isFlag(tfPassive))
+        // cross offers that have a better quality than this one. A zero
+        // threshold (the taker's price is not representable) already admits
+        // no offer, and incrementing it wraps around to the worst quality,
+        // which admits every offer.
+        if (ctx_.tx.isFlag(tfPassive) &&
+            !(psb.rules().enabled(fixCleanup3_5_0) && threshold.rate() == beast::kZero))
             ++threshold;
 
         // Don't send more than our balance.
@@ -522,13 +577,25 @@ OfferCreate::flowCross(
             domainID,
             j_);
 
-        // If stale offers were found remove them.
+        // If stale offers were found remove them. With fixCleanup3_6_0, a
+        // self-crossed offer is removed only because of this transaction, so
+        // its removal is not persistent.
+        bool const fix360Enabled = psb.rules().enabled(fixCleanup3_6_0);
         for (auto const& toRemove : result.removableOffers)
         {
-            if (auto const otr = psb.peek(keylet::offer(toRemove)))
-                offerDelete(psb, otr, j_);
-            if (auto const otr = psbCancel.peek(keylet::offer(toRemove)))
-                offerDelete(psbCancel, otr, j_);
+            auto const eraseMode = fix360Enabled && result.selfCrossedOffers.contains(toRemove)
+                ? EraseMode::Normal
+                : EraseMode::Persistent;
+            if (OfferEntryW otr(toRemove, psb, j_); otr)
+            {
+                // TODO: Handle the result of removeFromLedger (XRPLF/xrpld#8979).
+                std::ignore = otr.removeFromLedger(eraseMode);
+            }
+            if (OfferEntryW otr(toRemove, psbCancel, j_); otr)
+            {
+                // TODO: Handle the result of removeFromLedger (XRPLF/xrpld#8979).
+                std::ignore = otr.removeFromLedger(eraseMode);
+            }
         }
 
         // Determine the size of the final offer after crossing.
@@ -625,7 +692,7 @@ OfferCreate::formatAmount(STAmount const& amount)
 TER
 OfferCreate::applyHybrid(
     Sandbox& sb,
-    STLedgerEntry::pointer sleOffer,
+    OfferEntryW& sleOffer,
     Keylet const& offerKey,
     STAmount const& saTakerPays,
     STAmount const& saTakerGets,
@@ -633,7 +700,12 @@ OfferCreate::applyHybrid(
     std::function<void(SLE::Ref, std::optional<UInt256>)> const& setDir)
 {
     if (!sleOffer->isFieldPresent(sfDomainID))
-        return tecINTERNAL;  // LCOV_EXCL_LINE
+    {
+        // LCOV_EXCL_START
+        UNREACHABLE("xrpl::OfferCreate::applyHybrid : hybrid offer is missing DomainID");
+        return tecINTERNAL;
+        // LCOV_EXCL_STOP
+    }
 
     // set hybrid flag
     sleOffer->setFlag(lsfHybrid);
@@ -703,7 +775,7 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
     if (cancelSequence)
     {
         auto const seqProxy = SeqProxy::rawSequence(*cancelSequence);
-        auto const sleCancel = sb.peek(keylet::offer(accountID_, seqProxy));
+        OfferEntryW sleCancel(accountID_, seqProxy, sb, viewJ);
 
         // It's not an error to not find the offer to cancel: it might have
         // been consumed or removed. If it is found, however, it's an error
@@ -711,7 +783,7 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
         if (sleCancel)
         {
             JLOG(j_.debug()) << "Create cancels order " << *cancelSequence;
-            result = offerDelete(sb, sleCancel, viewJ);
+            result = sleCancel.removeFromLedger();
         }
     }
 
@@ -737,14 +809,14 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
         // Not XRP or MPT
         if (!saTakerPays.integral())
         {
-            auto const sle = sb.read(keylet::account(uPaysIssuerID));
+            auto const sle = AccountRootEntryR(uPaysIssuerID, sb);
             if (sle && sle->isFieldPresent(sfTickSize))
                 uTickSize = std::min(uTickSize, (*sle)[sfTickSize]);
         }
         // Not XRP or MPT
         if (!saTakerGets.integral())
         {
-            auto const sle = sb.read(keylet::account(uGetsIssuerID));
+            auto const sle = AccountRootEntryR(uGetsIssuerID, sb);
             if (sle && sle->isFieldPresent(sfTickSize))
                 uTickSize = std::min(uTickSize, (*sle)[sfTickSize]);
         }
@@ -894,7 +966,7 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
         {
             // Any ImmediateOrCancel offer that transfers absolutely no funds
             // returns tecKILLED rather than tesSUCCESS.  Motivation for the
-            // change is here: https://github.com/XRPLF/rippled/issues/4115
+            // change is here: https://github.com/XRPLF/xrpld/issues/4115
             return {tecKILLED, false};
         }
         return {tesSUCCESS, true};
@@ -931,12 +1003,12 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
         return {tesSUCCESS, true};
     }
 
-    auto const sleCreator = sb.peek(keylet::account(accountID_));
+    AccountRootEntryW sleCreator(accountID_, sb, viewJ);
     if (!sleCreator)
         return {tefINTERNAL, false};
 
     {
-        XRPAmount const reserve = accountReserve(sb, sleCreator, viewJ, {.ownerCountDelta = 1});
+        XRPAmount const reserve = sleCreator.reserve({.ownerCountDelta = 1});
         if (preFeeBalance_ < reserve)
         {
             // If we are here, the signing account had an insufficient reserve
@@ -970,7 +1042,7 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
     }
 
     // Update owner count.
-    increaseOwnerCount(sb, sleCreator, {}, 1, viewJ);
+    sleCreator.increaseOwnerCount(1);
 
     JLOG(j_.trace()) << "adding to book: " << to_string(saTakerPays.asset()) << " : "
                      << to_string(saTakerGets.asset())
@@ -1023,7 +1095,8 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
         // LCOV_EXCL_STOP
     }
 
-    auto const sleOffer = std::make_shared<SLE>(offerIndex);
+    OfferEntryW sleOffer(offerIndex, sb, j_);
+    sleOffer.newSle();
     sleOffer->setAccountID(sfAccount, accountID_);
     sleOffer->setFieldU32(sfSequence, offerSequence.value());
     sleOffer->setFieldH256(sfBookDirectory, dir.key);
@@ -1057,7 +1130,7 @@ OfferCreate::applyGuts(Sandbox& sb, Sandbox& sbCancel)
             return {res, true};  // LCOV_EXCL_LINE
     }
 
-    sb.insert(sleOffer);
+    sleOffer.insertIntoView();
 
     if (!bookExisted)
         ctx_.addOrderBook(book);

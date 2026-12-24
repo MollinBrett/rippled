@@ -379,8 +379,14 @@ class DirectedOffer_test : public beast::unit_test::Suite
         wrapper[sfSignerEntry.jsonName] = entry;
         json::Value counterparties{json::ValueType::Array};
         counterparties.append(wrapper);
+        // The local checks (passesLocalChecks, isArrayElementOkay) refuse an
+        // array element that is not the object its array declares, so the
+        // submission itself fails and the engine never sees the transaction.
+        // One that reaches the engine another way is refused by
+        // Transactor::preflight1 with temMALFORMED: see
+        // testArrayElementsInEngine in DirectedOfferMalformed_test.cpp.
         jv[sfCounterparties.jsonName] = counterparties;
-        env(jv, Ter(temMALFORMED));
+        env(jv, Ter(telENV_RPC_FAILED));
         env.close();
         BEAST_EXPECTS(env.ownerCount(s.alice) == 1, std::to_string(env.ownerCount(s.alice)));
     }

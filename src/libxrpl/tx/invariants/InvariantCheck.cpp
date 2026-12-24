@@ -163,7 +163,7 @@ XRPNotCreated::visitEntry(bool isDelete, SLE::ConstRef before, SLE::ConstRef aft
                 {
                     XRPL_ASSERT(
                         isXRP((*before)[sfFeeAmount]),
-                        "XRPNotCreated::visitEntry : Sponsorship.FeeAmount is XRP");
+                        "xrpl::XRPNotCreated::visitEntry : before Sponsorship.FeeAmount is XRP");
                     drops_ -= (*before)[sfFeeAmount].xrp().drops();
                 }
                 break;
@@ -199,7 +199,7 @@ XRPNotCreated::visitEntry(bool isDelete, SLE::ConstRef before, SLE::ConstRef aft
             {
                 XRPL_ASSERT(
                     isXRP((*after)[sfFeeAmount]),
-                    "XRPNotCreated::visitEntry : Sponsorship.FeeAmount is XRP");
+                    "xrpl::XRPNotCreated::visitEntry : after Sponsorship.FeeAmount is XRP");
                 drops_ += (*after)[sfFeeAmount].xrp().drops();
             }
             break;
@@ -750,7 +750,7 @@ ValidNewAccountRoot::visitEntry(bool, SLE::ConstRef before, SLE::ConstRef after)
     {
         accountsCreated_++;
         accountSeq_ = (*after)[sfSequence];
-        pseudoAccount_ = isPseudoAccount(after);
+        pseudoAccount_ = isPseudoAccountSle(after);
         flags_ = after->getFlags();
     }
 }
@@ -820,7 +820,7 @@ ValidNewAccountRoot::finalize(
 
 static std::optional<STAmount>
 clawbackTrustLineBalanceInHolderTerms(
-    SLE::const_pointer const& sle,
+    SLE::ConstPointer const& sle,
     AccountID const& holder,
     AccountID const& issuer,
     Currency const& currency)
@@ -1131,9 +1131,9 @@ ValidPseudoAccounts::visitEntry(bool isDelete, SLE::ConstRef before, SLE::ConstR
     if (after && after->getType() == ltACCOUNT_ROOT)
     {
         bool const isPseudo = [&] {
-            // isPseudoAccount checks that any of the pseudo-account fields are
-            // set.
-            if (isPseudoAccount(after))
+            // isPseudoAccountSle checks that any of the pseudo-account fields
+            // are set.
+            if (isPseudoAccountSle(after))
                 return true;
             // Not all pseudo-accounts have a zero sequence, but all accounts
             // with a zero sequence had better be pseudo-accounts.
@@ -1219,7 +1219,7 @@ ValidPseudoAccounts::finalize(
     for (auto const& [owner, indexes] : ownerDirAdditions_)
     {
         auto const root = view.read(keylet::account(owner));
-        if (!root || !isPseudoAccount(root))
+        if (!root || !isPseudoAccountSle(root))
             continue;
 
         for (auto const& index : indexes)
@@ -1279,10 +1279,8 @@ NoModifiedUnmodifiableFields::finalize(
         }
         return changed;
     };
-    for (auto const& slePair : changedEntries_)
+    for (auto const& [before, after] : changedEntries_)
     {
-        auto const& before = slePair.first;
-        auto const& after = slePair.second;
         auto const type = after->getType();
         // featureLendingProtocol gates enforcement, not detection: changes are
         // always logged, but the transaction is only failed once the amendment

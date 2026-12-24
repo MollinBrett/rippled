@@ -1,3 +1,4 @@
+// cspell:words underlyings
 #include <xrpl/tx/transactors/vault/VaultCreate.h>
 
 #include <xrpl/basics/Log.h>
@@ -6,6 +7,7 @@
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/MPTokenHelpers.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
@@ -146,11 +148,8 @@ VaultCreate::preclaim(PreclaimContext const& ctx)
     // Check for pseudo-account issuers - we do not want a vault to hold such
     // assets (e.g. MPT shares to other vaults or AMM LPTokens) as they would be
     // impossible to clawback (should the need arise)
-    if (!vaultAsset.native())
-    {
-        if (isPseudoAccount(ctx.view, vaultAsset.getIssuer()))
-            return tecWRONG_ASSET;
-    }
+    if (!vaultAsset.native() && isPseudoAccount(ctx.view, vaultAsset.getIssuer()))
+        return tecWRONG_ASSET;
 
     // Cannot create Vault for an Asset frozen for the vault owner
     if (isFrozen(ctx.view, account, vaultAsset))
@@ -207,8 +206,8 @@ VaultCreate::doApply()
     auto const& tx = ctx_.tx;
     auto const applyViewContext = ctx_.getApplyViewContext();
     auto const sequence = tx.getSeqProxy();
-    auto const owner = view().peek(keylet::account(accountID_));
-    if (owner == nullptr)
+    AccountRootEntryW owner(accountID_, view(), j_);
+    if (!owner)
         return tefINTERNAL;  // LCOV_EXCL_LINE
 
     auto const vault = std::make_shared<SLE>(keylet::vault(accountID_, sequence));
@@ -216,11 +215,11 @@ VaultCreate::doApply()
     if (auto ter = dirLink(view(), accountID_, vault))
         return ter;
     // We will create Vault and PseudoAccount, hence increase OwnerCount by 2
-    increaseOwnerCount(view(), owner, {}, 2, j_);
-    if (preFeeBalance_ < accountReserve(view(), owner, j_))
+    owner.increaseOwnerCount(2);
+    if (preFeeBalance_ < owner.reserve())
         return tecINSUFFICIENT_RESERVE;
 
-    auto maybePseudo = createPseudoAccount(view(), vault->key(), sfVaultID);
+    auto maybePseudo = AccountRootEntryW::createPseudoAccount(view(), vault->key(), sfVaultID, j_);
     if (!maybePseudo)
         return maybePseudo.error();  // LCOV_EXCL_LINE
     auto const& pseudo = *maybePseudo;

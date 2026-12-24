@@ -1,5 +1,7 @@
+#include <test/jtx/AMM.h>
 #include <test/jtx/Account.h>
 #include <test/jtx/Env.h>
+#include <test/jtx/JTx.h>
 #include <test/jtx/TestHelpers.h>
 #include <test/jtx/amount.h>
 #include <test/jtx/balance.h>  // IWYU pragma: keep
@@ -16,8 +18,10 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/json/json_value.h>
 #include <xrpl/ledger/OpenView.h>
+#include <xrpl/ledger/View.h>
 #include <xrpl/protocol/Asset.h>
 #include <xrpl/protocol/Feature.h>
+#include <xrpl/protocol/IOUAmount.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Issue.h>
 #include <xrpl/protocol/Keylet.h>
@@ -26,10 +30,13 @@
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STLedgerEntry.h>
+#include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/invariants/FreezeInvariant.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -43,7 +50,8 @@ namespace xrpl::test {
 /**
  * Issuer and account controls on DirectedOfferCreate and on a purchase with
  * DirectedOfferAccept: freezes, MPT locks, authorization, issuance flags,
- * rippling and the holdings each side needs.
+ * rippling, the holdings each side needs, and the authorization an AMM's
+ * LPToken carries from its pool's assets.
  *
  * Every refusal goes through refused(), which checks that the offer, both
  * parties' balances in both assets, the locked MPT amounts, the owner counts
@@ -100,6 +108,143 @@ class DirectedOfferControls_test : public beast::unit_test::Suite
             env.close();
         }
     };
+
+    // The parties to an offer paid in an AMM's LPToken. gw issues the
+    // lockable USD alice sells. bank issues an EUR that requires
+    // authorization. bob is the AMM's only liquidity provider and the buyer.
+    struct LpParties
+    {
+        jtx::Account gw{"gw"};
+        jtx::Account bank{"bank"};
+        jtx::Account alice{"alice"};
+        jtx::Account bob{"bob"};
+        jtx::IOU usd = gw["USD"];
+        jtx::IOU eur = bank["EUR"];
+    };
+
+    // Funds the parties and returns an AMM with bank's EUR, which requires
+    // authorization, as one pool asset. bob, authorized, pools all 10'000 of
+    // his EUR and so holds every LPToken, on an EUR line left empty. alice
+    // holds 1'000 USD and neither an EUR nor an LPToken line.
+    //
+    // An AMM keeps its two assets in sorted order. The pool is XRP/EUR, with
+    // EUR as sfAsset2; with restrictedFirst it is EUR/JPY, with EUR as
+    // sfAsset, so that checkLPTokenAuthorization refuses on either asset.
+    jtx::AMM
+    makeEurPool(jtx::Env& env, LpParties const& p, bool restrictedFirst = false)
+    {
+        using namespace jtx;
+        env.fund(XRP(30'000), p.gw, p.bank, p.alice, p.bob);
+        env.close();
+        env(fset(p.gw, asfAllowTrustLineLocking));
+        env(fset(p.bank, asfRequireAuth));
+        env.close();
+        env.trust(p.usd(100'000), p.alice, p.bob);
+        env.trust(p.eur(100'000), p.bob);
+        env.close();
+        env(trust(p.bank, p.eur(0), p.bob, tfSetfAuth));
+        env.close();
+        env(pay(p.gw, p.alice, p.usd(1'000)));
+        env(pay(p.bank, p.bob, p.eur(10'000)));
+        env.close();
+
+        // Env reports a balance under its issuer's name, so the AMM account
+        // needs one. The pool's assets are checked to be in the order asked.
+        auto const checkPool = [&](AMM const& amm) {
+            env.memoize(Account{"amm", amm.ammAccount()});
+            auto const sleAccount = env.le(keylet::account(amm.ammAccount()));
+            if (!BEAST_EXPECT(sleAccount))
+                return;
+            auto const sleAmm = env.le(keylet::amm(sleAccount->at(sfAMMID)));
+            if (!BEAST_EXPECT(sleAmm))
+                return;
+            Asset const restricted = p.eur.asset();
+            Asset const first = sleAmm->at(sfAsset);
+            Asset const second = sleAmm->at(sfAsset2);
+            BEAST_EXPECTS(
+                (restrictedFirst ? first : second) == restricted,
+                to_string(first) + " / " + to_string(second));
+        };
+
+        if (!restrictedFirst)
+        {
+            AMM amm(env, p.bob, XRP(10'000), p.eur(10'000));
+            checkPool(amm);
+            return amm;
+        }
+
+        auto const jpy = p.gw["JPY"];
+        env.trust(jpy(100'000), p.bob);
+        env.close();
+        env(pay(p.gw, p.bob, jpy(10'000)));
+        env.close();
+        AMM amm(env, p.bob, p.eur(10'000), jpy(10'000));
+        checkPool(amm);
+        return amm;
+    }
+
+    // bank authorizes the account's EUR line, which the account opens.
+    static void
+    authorizeEur(jtx::Env& env, LpParties const& p, jtx::Account const& account)
+    {
+        using namespace jtx;
+        env(trust(p.bank, p.eur(0), account, tfSetfAuth));
+        env(trust(account, p.eur(100)));
+        env.close();
+    }
+
+    // An XRP/BTC pool whose BTC is an MPT that requires authorization. bob,
+    // authorized, pools all 10'000 of his BTC with 10'000 XRP and holds
+    // every LPToken. alice holds 1'000 of gw's lockable USD; the issuer
+    // authorizes her for the BTC only when authorizeAlice is set.
+    struct MptPool
+    {
+        jtx::Account gw{"gw"};
+        jtx::Account alice{"alice"};
+        jtx::Account bob{"bob"};
+        jtx::IOU usd = gw["USD"];
+        jtx::MPTTester btc;
+        std::optional<jtx::AMM> amm;
+
+        MptPool(jtx::Env& env, bool authorizeAlice)
+            : btc(env, gw, {.holders = {alice, bob}, .xrpHolders = jtx::XRP(30'000)})
+        {
+            using namespace jtx;
+            std::vector<Account> authorized{bob};
+            if (authorizeAlice)
+                authorized.push_back(alice);
+            btc.create({
+                .maxAmt = 1'000'000,
+                .authorize = authorized,
+                .pay = {{{bob}, 10'000}},
+                .flags = tfMPTRequireAuth | tfMPTCanTrade | tfMPTCanTransfer,
+                .authHolder = true,
+            });
+            env(fset(gw, asfAllowTrustLineLocking));
+            env.close();
+            env.trust(usd(100'000), alice, bob);
+            env.close();
+            env(pay(gw, alice, usd(1'000)));
+            env.close();
+            amm.emplace(env, bob, XRP(10'000), btc(10'000));
+            // Env reports a balance under its issuer's name.
+            env.memoize(Account{"amm", amm->ammAccount()});
+        }
+    };
+
+    // What checkLPTokenAuthorization, the upstream check the transactors
+    // call, says of the account and the LPToken now.
+    void
+    expectLpAuth(
+        jtx::Env& env,
+        jtx::Account const& account,
+        Issue const& lpIssue,
+        TER const& expected,
+        std::source_location const& loc = std::source_location::current())
+    {
+        TER const ter = checkLPTokenAuthorization(*env.current(), account.id(), lpIssue);
+        expect(ter == expected, transToken(ter), loc.file_name(), static_cast<int>(loc.line()));
+    }
 
     // Who trades what in one offer.
     struct Deal
@@ -1886,12 +2031,19 @@ class DirectedOfferControls_test : public beast::unit_test::Suite
 
     // Same-currency IOUs from two issuers: a buyer that set its own global
     // freeze, or froze its own side of the sold asset's line, is refused with
-    // tecFROZEN instead of failing the freeze invariant, whether a third
-    // party or the buyer itself issues the payment asset. Its own deep freeze
-    // of the payment line leaves it unfunded. The other freezes a party can
-    // set on its own side do not reach the invariant and block nothing. A
-    // buyer that issues the sold asset has no line of its own in it, and
-    // with two currency codes the buyer's own global freeze does not matter.
+    // tecFROZEN, whether a third party or the buyer itself issues the payment
+    // asset. The refusal is deliberately broader than the freeze invariant
+    // needs. Since fixCleanup3_5_0 the invariant applies an account's own
+    // freeze flags only when the account has an issuer's side of one of the
+    // lines that moved: it would still fail the purchase of a buyer that
+    // issues the payment asset, and would pass that of a buyer that only
+    // holds both IOUs. The transactor refuses every such buyer, as
+    // docs/directed-offer.md says; testSameCurrencyFreezeInvariant replays
+    // both purchases through the invariant. The buyer's own deep freeze of
+    // the payment line leaves it unfunded. The other freezes a party can set
+    // on its own side block nothing. A buyer that issues the sold asset has
+    // no line of its own in it, and with two currency codes the buyer's own
+    // global freeze does not matter.
     void
     testSameCurrencyBuyerFreeze(FeatureBitset features)
     {
@@ -1899,6 +2051,9 @@ class DirectedOfferControls_test : public beast::unit_test::Suite
         using namespace jtx;
         using namespace directed_offer;
 
+        // Two third parties issue the USDs and the buyer only holds them.
+        // The freeze invariant would no longer fail this purchase; the
+        // transactor refuses it all the same.
         {
             Env env{*this, features};
             Account const gw{"gw"};
@@ -1949,7 +2104,7 @@ class DirectedOfferControls_test : public beast::unit_test::Suite
             // The buyer deep froze its own side of the payment line. A deep
             // frozen line holds nothing spendable, so the purchase is
             // unfunded. The doc names no code for this; what matters is a
-            // result the buyer can act on, not a failed freeze invariant.
+            // result the buyer can act on.
             env(trust(bob, bankUsd(100'000), tfSetFreeze | tfSetDeepFreeze));
             env.close();
             refused(env, deal, tecUNFUNDED_PAYMENT, buy());
@@ -1992,8 +2147,9 @@ class DirectedOfferControls_test : public beast::unit_test::Suite
         // The buyer issues the payment asset itself, under the sold asset's
         // currency code. The purchase still credits it on its line in the
         // sold USD, which the freeze invariant reads under the buyer's own
-        // currency, so its own freezes are refused in the same way: with
-        // tecFROZEN, a fee, and nothing moved.
+        // currency. Having the issuer's side of the line it pays on, this is
+        // the buyer the invariant would still fail, so its own freezes must
+        // be refused: with tecFROZEN, a fee, and nothing moved.
         {
             Env env{*this, features};
             Account const gw{"gw"};
@@ -2119,6 +2275,625 @@ class DirectedOfferControls_test : public beast::unit_test::Suite
         }
     }
 
+    // What the freeze invariant says of a transaction that changed each
+    // trust line from `first` to `second`, in the current ledger.
+    bool
+    freezeInvariantAllows(
+        jtx::Env& env,
+        STTx const& tx,
+        std::vector<std::pair<SLE::ConstPointer, SLE::ConstPointer>> const& lines)
+    {
+        TransfersNotFrozen invariant;
+        for (auto const& [before, after] : lines)
+        {
+            if (!BEAST_EXPECT(before && after))
+                return false;
+            invariant.visitEntry(false, before, after);
+        }
+        return invariant.finalize(
+            tx,
+            tesSUCCESS,
+            XRPAmount{0},
+            *env.current(),
+            beast::Journal{beast::Journal::getNullSink()});
+    }
+
+    // Pins that the same-currency refusal is deliberately broader than the
+    // freeze invariant needs, as docs/directed-offer.md says. Since
+    // fixCleanup3_5_0 the invariant applies an account's own freeze flags
+    // only when that account has an issuer's side of one of the lines that
+    // moved. A buyer that holds both USDs from two third parties has none,
+    // so the invariant would pass its purchase; a buyer that issues the
+    // payment USD has one, so the invariant would fail it. The transactor
+    // refuses both with tecFROZEN.
+    //
+    // The invariant never sees a refused purchase, so each case settles the
+    // purchase without the freeze and then replays the trust-line changes
+    // it made through the invariant with the buyer's freeze in place.
+    void
+    testSameCurrencyFreezeInvariant(FeatureBitset features)
+    {
+        testcase("Buyer's own freeze is refused more widely than the freeze invariant needs");
+        using namespace jtx;
+        using namespace directed_offer;
+
+        enum class Freeze { Global, SoldLine };
+        for (bool const buyerIssuesPayment : {false, true})
+        {
+            for (auto const freeze : {Freeze::Global, Freeze::SoldLine})
+            {
+                Env env{*this, features};
+                Account const gw{"gw"};
+                Account const bank{"bank"};
+                Account const alice{"alice"};
+                Account const bob{"bob"};
+                auto const usd = gw["USD"];
+                auto const paid = buyerIssuesPayment ? bob["USD"] : bank["USD"];
+                env.fund(XRP(10'000), gw, bank, alice, bob);
+                env.close();
+                env(fset(gw, asfAllowTrustLineLocking));
+                env.trust(usd(100'000), alice, bob);
+                env.trust(paid(100'000), alice);
+                env.close();
+                env(pay(gw, alice, usd(1'000)));
+                env(pay(gw, bob, usd(50)));
+                if (!buyerIssuesPayment)
+                {
+                    env.trust(paid(100'000), bob);
+                    env(pay(bank, bob, paid(500)));
+                }
+                env.close();
+
+                auto const seq = env.seq(alice);
+                env(create(alice, usd(10), paid.issue(), {{usd(1), paid(2)}}),
+                    Counterparties({bob}));
+                env.close();
+                Deal const deal{alice, bob, keylet(alice, seq), usd.asset(), paid.asset()};
+                auto const buy = [&] { return accept(bob, deal.offer.key, usd(5)); };
+                expectOffer(env, deal.offer, usd(10));
+
+                auto const setFreeze = [&](bool set) {
+                    if (freeze == Freeze::Global)
+                    {
+                        env(set ? fset(bob, asfGlobalFreeze) : fclear(bob, asfGlobalFreeze));
+                    }
+                    else
+                    {
+                        env(trust(bob, usd(100'000), set ? tfSetFreeze : tfClearFreeze));
+                    }
+                    env.close();
+                };
+
+                // A third-party buyer holds both USDs and issues neither.
+                env.require(Balance(bob, usd(50)));
+                if (!buyerIssuesPayment)
+                    env.require(Balance(bob, paid(500)));
+
+                // The documented rule: with its own freeze in place the
+                // buyer is refused, whoever issues the payment asset.
+                setFreeze(true);
+                refused(env, deal, tecFROZEN, buy());
+                setFreeze(false);
+
+                // Every line of the two parties in the two USDs. A purchase
+                // changes the buyer's in the sold USD, and the buyer's and
+                // the seller's in the payment USD (one line between them
+                // when the buyer issues it).
+                std::vector<Keylet> lineKeys{
+                    keylet::trustLine(bob.id(), usd.issue()),
+                    keylet::trustLine(alice.id(), usd.issue()),
+                    keylet::trustLine(alice.id(), paid.issue())};
+                if (!buyerIssuesPayment)
+                    lineKeys.push_back(keylet::trustLine(bob.id(), paid.issue()));
+                std::vector<SLE::ConstPointer> before;
+                before.reserve(lineKeys.size());
+                for (auto const& key : lineKeys)
+                    before.push_back(env.le(key));
+
+                // Without the freeze the purchase settles.
+                auto const jt = env.jt(buy());
+                if (!BEAST_EXPECT(jt.stx))
+                    return;
+                env.submit(jt);
+                env.close();
+                env.require(Balance(bob, usd(55)));
+                env.require(Balance(alice, paid(10)));
+                if (!buyerIssuesPayment)
+                    env.require(Balance(bob, paid(490)));
+                expectOffer(env, deal.offer, usd(5));
+
+                // The changes the purchase made, as the invariant visits
+                // them: each line before it and as it is now.
+                auto const changes = [&] {
+                    std::vector<std::pair<SLE::ConstPointer, SLE::ConstPointer>> lines;
+                    lines.reserve(lineKeys.size());
+                    for (std::size_t i = 0; i < lineKeys.size(); ++i)
+                        lines.emplace_back(before[i], env.le(lineKeys[i]));
+                    return lines;
+                };
+
+                // With no freeze the invariant passes the purchase, as it
+                // did when the purchase settled.
+                BEAST_EXPECT(freezeInvariantAllows(env, *jt.stx, changes()));
+
+                // The same changes with the buyer's freeze back in place.
+                setFreeze(true);
+                bool const allowed = freezeInvariantAllows(env, *jt.stx, changes());
+                BEAST_EXPECTS(
+                    allowed == !buyerIssuesPayment,
+                    std::string{"the freeze invariant "} + (allowed ? "passes" : "fails") +
+                        " a purchase by a buyer that " +
+                        (buyerIssuesPayment ? "issues the payment asset" : "only holds both IOUs"));
+
+                // Either way the transactor still refuses the next purchase.
+                refused(env, deal, tecFROZEN, buy());
+            }
+        }
+    }
+
+    // An AMM's LPToken as the payment asset. A seller authorized for both of
+    // the pool's assets, with an LPToken line, is paid by a liquidity
+    // provider in LPTokens: they move from the buyer's line to the seller's,
+    // none is minted or burnt, and the pool is as it was.
+    void
+    testLpTokenPayment(FeatureBitset features)
+    {
+        testcase("An AMM's LPToken as the payment asset");
+        using namespace jtx;
+        using namespace directed_offer;
+
+        for (bool const restrictedFirst : {false, true})
+        {
+            Env env{*this, features};
+            LpParties const p;
+            AMM const amm = makeEurPool(env, p, restrictedFirst);
+            Issue const lpIssue = amm.lptIssue();
+            auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+            STAmount const pooled{amm.tokens(), lpIssue};
+            env.require(Balance(p.bob, pooled));
+
+            // alice may hold both pool assets, and opens an LPToken line.
+            authorizeEur(env, p, p.alice);
+            env.trust(lp(1'000'000), p.alice);
+            env.close();
+            expectLpAuth(env, p.alice, lpIssue, tesSUCCESS);
+            expectLpAuth(env, p.bob, lpIssue, tesSUCCESS);
+            auto const aliceOwners = env.ownerCount(p.alice);
+            auto const bobOwners = env.ownerCount(p.bob);
+
+            // 10 USD at 100 LPTokens each.
+            auto const seq = env.seq(p.alice);
+            env(create(p.alice, p.usd(10), lpIssue, {{p.usd(1), lp(100)}}),
+                Counterparties({p.bob}));
+            env.close();
+            Keylet const offerKeylet = keylet(p.alice, seq);
+            expectOffer(env, offerKeylet, p.usd(10));
+            env.require(Balance(p.alice, p.usd(990)));
+            BEAST_EXPECTS(
+                env.ownerCount(p.alice) == aliceOwners + 1,
+                std::to_string(env.ownerCount(p.alice)));
+            {
+                auto const sle = env.le(offerKeylet);
+                if (!BEAST_EXPECT(sle))
+                    return;
+                Asset const paymentAsset = sle->at(sfPaymentAsset);
+                BEAST_EXPECTS(paymentAsset == Asset{lpIssue}, to_string(paymentAsset));
+            }
+
+            // bob buys 4 USD with 400 of his LPTokens.
+            env(accept(p.bob, offerKeylet.key, p.usd(4)));
+            env.close();
+            env.require(Balance(p.bob, p.usd(4)));
+            env.require(Balance(p.bob, pooled - lp(400)));
+            env.require(Balance(p.alice, lp(400)));
+            env.require(Balance(p.alice, p.usd(990)));
+            expectOffer(env, offerKeylet, p.usd(6));
+            BEAST_EXPECTS(
+                env.ownerCount(p.alice) == aliceOwners + 1,
+                std::to_string(env.ownerCount(p.alice)));
+            BEAST_EXPECTS(
+                env.ownerCount(p.bob) == bobOwners, std::to_string(env.ownerCount(p.bob)));
+
+            // The seller's LPToken line holds the payment under the limit
+            // she set, and the AMM counts both as LPToken holders.
+            {
+                auto const line = env.le(keylet::trustLine(p.alice.id(), lpIssue));
+                if (!BEAST_EXPECT(line))
+                    return;
+                bool const aliceIsLow = p.alice.id() < lpIssue.account;
+                STAmount const limit = line->at(aliceIsLow ? sfLowLimit : sfHighLimit);
+                BEAST_EXPECTS(limit.iou() == lp(1'000'000).iou(), limit.getFullText());
+            }
+            BEAST_EXPECTS(
+                amm.expectLPTokens(p.alice, IOUAmount{400, 0}),
+                to_string(amm.getLPTokensBalance(p.alice.id())));
+            BEAST_EXPECTS(
+                amm.expectLPTokens(p.bob, (pooled - lp(400)).iou()),
+                to_string(amm.getLPTokensBalance(p.bob.id())));
+
+            // The pool is untouched: the outstanding LPTokens are the ones
+            // bob was issued.
+            BEAST_EXPECTS(
+                amm.getLPTokensBalance() == amm.tokens(), to_string(amm.getLPTokensBalance()));
+
+            // The rest of the offer sells the same way and closes it.
+            env(accept(p.bob, offerKeylet.key, p.usd(6)));
+            env.close();
+            BEAST_EXPECT(!env.le(offerKeylet));
+            env.require(Balance(p.bob, p.usd(10)));
+            env.require(Balance(p.bob, pooled - lp(1'000)));
+            env.require(Balance(p.alice, lp(1'000)));
+            BEAST_EXPECTS(
+                env.ownerCount(p.alice) == aliceOwners, std::to_string(env.ownerCount(p.alice)));
+            BEAST_EXPECTS(
+                amm.getLPTokensBalance() == amm.tokens(), to_string(amm.getLPTokensBalance()));
+        }
+    }
+
+    // A seller that holds an LPToken line but is not authorized for one of
+    // the AMM's pool assets may not be paid in the LPToken. The create is
+    // refused with what checkLPTokenAuthorization returns, which is
+    // requireAuth (WeakAuth) of the restricted pool asset: tecNO_LINE with
+    // no line for an IOU whose issuer requires authorization, tecNO_AUTH
+    // with a line that is not authorized, and tecNO_AUTH for an MPT with no
+    // MPToken or one that is not authorized. Nothing is locked.
+    void
+    testCreateLpTokenUnauthorized(FeatureBitset features)
+    {
+        testcase("Create paid in an LPToken needs the seller authorized for the pool");
+        using namespace jtx;
+        using namespace directed_offer;
+
+        for (bool const restrictedFirst : {false, true})
+        {
+            Env env{*this, features};
+            LpParties const p;
+            AMM const amm = makeEurPool(env, p, restrictedFirst);
+            Issue const lpIssue = amm.lptIssue();
+            auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+            auto const offer = [&] {
+                return create(p.alice, p.usd(10), lpIssue, {{p.usd(1), lp(100)}});
+            };
+            auto const deal = [&] {
+                return nextOffer(env, p.alice, p.bob, p.usd.asset(), Asset{lpIssue});
+            };
+
+            // alice holds an LPToken line, so the seller's holding is not
+            // what is missing, and no EUR line at all.
+            env.trust(lp(1'000'000), p.alice);
+            env.close();
+            BEAST_EXPECT(env.le(keylet::trustLine(p.alice.id(), lpIssue)));
+            BEAST_EXPECT(!env.le(keylet::trustLine(p.alice.id(), p.eur.issue())));
+            expectLpAuth(env, p.alice, lpIssue, tecNO_LINE);
+            refused(env, deal(), tecNO_LINE, offer(), Counterparties({p.bob}));
+
+            // An EUR line the issuer has not authorized is not enough.
+            env(trust(p.alice, p.eur(100)));
+            env.close();
+            expectLpAuth(env, p.alice, lpIssue, tecNO_AUTH);
+            refused(env, deal(), tecNO_AUTH, offer(), Counterparties({p.bob}));
+            env.require(Balance(p.alice, p.usd(1'000)));
+
+            // Once the issuer authorizes her the same create locks 10 USD.
+            env(trust(p.bank, p.eur(0), p.alice, tfSetfAuth));
+            env.close();
+            expectLpAuth(env, p.alice, lpIssue, tesSUCCESS);
+            auto const owners = env.ownerCount(p.alice);
+            auto const seq = env.seq(p.alice);
+            env(offer(), Counterparties({p.bob}));
+            env.close();
+            expectOffer(env, keylet(p.alice, seq), p.usd(10));
+            env.require(Balance(p.alice, p.usd(990)));
+            BEAST_EXPECTS(
+                env.ownerCount(p.alice) == owners + 1, std::to_string(env.ownerCount(p.alice)));
+        }
+
+        // An MPT can only be an AMM pool asset once featureMPTokensV2 is
+        // enabled.
+        if (!features[featureMPTokensV2])
+            return;
+
+        Env env{*this, features};
+        MptPool s{env, false};
+        Issue const lpIssue = s.amm->lptIssue();
+        auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+        auto const offer = [&] {
+            return create(s.alice, s.usd(10), lpIssue, {{s.usd(1), lp(100)}});
+        };
+        auto const deal = [&] {
+            return nextOffer(env, s.alice, s.bob, s.usd.asset(), Asset{lpIssue});
+        };
+        env.trust(lp(1'000'000), s.alice);
+        env.close();
+
+        // alice has no MPToken for the pool's BTC.
+        BEAST_EXPECT(!env.le(keylet::mptoken(s.btc.issuanceID(), s.alice.id())));
+        expectLpAuth(env, s.alice, lpIssue, tecNO_AUTH);
+        refused(env, deal(), tecNO_AUTH, offer(), Counterparties({s.bob}));
+
+        // An MPToken the issuer has not authorized is not enough.
+        s.btc.authorize({.account = s.alice});
+        expectLpAuth(env, s.alice, lpIssue, tecNO_AUTH);
+        refused(env, deal(), tecNO_AUTH, offer(), Counterparties({s.bob}));
+        env.require(Balance(s.alice, s.usd(1'000)));
+
+        // Once the issuer authorizes her the same create locks 10 USD.
+        s.btc.authorize({.account = s.gw, .holder = s.alice});
+        expectLpAuth(env, s.alice, lpIssue, tesSUCCESS);
+        auto const seq = env.seq(s.alice);
+        env(offer(), Counterparties({s.bob}));
+        env.close();
+        expectOffer(env, keylet(s.alice, seq), s.usd(10));
+        env.require(Balance(s.alice, s.usd(990)));
+    }
+
+    // A seller authorized for the pool's assets when it made the offer, and
+    // not when a buyer accepts, cannot be paid in the LPToken: the purchase
+    // is refused with what checkLPTokenAuthorization returns for the seller,
+    // and nothing moves. An IOU authorization is lost with the line, which
+    // only its holder can remove; an MPT issuer withdraws its own.
+    void
+    testAcceptLpTokenSellerUnauthorized(FeatureBitset features)
+    {
+        testcase("Seller loses its authorization for the LPToken's pool");
+        using namespace jtx;
+        using namespace directed_offer;
+
+        {
+            Env env{*this, features};
+            LpParties const p;
+            AMM const amm = makeEurPool(env, p);
+            Issue const lpIssue = amm.lptIssue();
+            auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+            STAmount const pooled{amm.tokens(), lpIssue};
+
+            authorizeEur(env, p, p.alice);
+            env.trust(lp(1'000'000), p.alice);
+            env.close();
+
+            auto const seq = env.seq(p.alice);
+            env(create(p.alice, p.usd(10), lpIssue, {{p.usd(1), lp(100)}}),
+                Counterparties({p.bob}));
+            env.close();
+            Deal const deal{p.alice, p.bob, keylet(p.alice, seq), p.usd.asset(), Asset{lpIssue}};
+            auto const buy = [&] { return accept(p.bob, deal.offer.key, p.usd(4)); };
+            expectOffer(env, deal.offer, p.usd(10));
+
+            // alice removes her empty EUR line, and her authorization with
+            // it. bob is authorized throughout.
+            env(trust(p.alice, p.eur(0)));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::trustLine(p.alice.id(), p.eur.issue())));
+            expectLpAuth(env, p.alice, lpIssue, tecNO_LINE);
+            expectLpAuth(env, p.bob, lpIssue, tesSUCCESS);
+            refused(env, deal, tecNO_LINE, buy());
+
+            // A line she opens again is not authorized.
+            env(trust(p.alice, p.eur(100)));
+            env.close();
+            expectLpAuth(env, p.alice, lpIssue, tecNO_AUTH);
+            refused(env, deal, tecNO_AUTH, buy());
+            env.require(Balance(p.bob, pooled));
+            env.require(Balance(p.alice, lp(0)));
+
+            // Once the issuer authorizes the new line the same purchase
+            // settles.
+            env(trust(p.bank, p.eur(0), p.alice, tfSetfAuth));
+            env.close();
+            expectLpAuth(env, p.alice, lpIssue, tesSUCCESS);
+            env(buy());
+            env.close();
+            env.require(Balance(p.alice, lp(400)));
+            env.require(Balance(p.bob, pooled - lp(400)));
+            env.require(Balance(p.bob, p.usd(4)));
+            expectOffer(env, deal.offer, p.usd(6));
+        }
+
+        // An MPT can only be an AMM pool asset once featureMPTokensV2 is
+        // enabled.
+        if (!features[featureMPTokensV2])
+            return;
+
+        Env env{*this, features};
+        MptPool s{env, true};
+        Issue const lpIssue = s.amm->lptIssue();
+        auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+        STAmount const pooled{s.amm->tokens(), lpIssue};
+        env.trust(lp(1'000'000), s.alice);
+        env.close();
+
+        auto const seq = env.seq(s.alice);
+        env(create(s.alice, s.usd(10), lpIssue, {{s.usd(1), lp(100)}}), Counterparties({s.bob}));
+        env.close();
+        Deal const deal{s.alice, s.bob, keylet(s.alice, seq), s.usd.asset(), Asset{lpIssue}};
+        auto const buy = [&] { return accept(s.bob, deal.offer.key, s.usd(4)); };
+        expectOffer(env, deal.offer, s.usd(10));
+
+        // The issuer of the pool's BTC de-authorizes the seller.
+        s.btc.authorize({.account = s.gw, .holder = s.alice, .flags = tfMPTUnauthorize});
+        expectLpAuth(env, s.alice, lpIssue, tecNO_AUTH);
+        expectLpAuth(env, s.bob, lpIssue, tesSUCCESS);
+        refused(env, deal, tecNO_AUTH, buy());
+        env.require(Balance(s.bob, pooled));
+        env.require(Balance(s.alice, lp(0)));
+
+        // Authorized again, she is paid.
+        s.btc.authorize({.account = s.gw, .holder = s.alice});
+        expectLpAuth(env, s.alice, lpIssue, tesSUCCESS);
+        env(buy());
+        env.close();
+        env.require(Balance(s.alice, lp(400)));
+        env.require(Balance(s.bob, pooled - lp(400)));
+        env.require(Balance(s.bob, s.usd(4)));
+        expectOffer(env, deal.offer, s.usd(6));
+    }
+
+    // A buyer no longer authorized for one of the pool's assets cannot spend
+    // its LPTokens on a purchase, though it still holds them and the LPToken
+    // itself needs no authorization: the purchase is refused with what
+    // checkLPTokenAuthorization returns for the buyer, and nothing moves.
+    void
+    testAcceptLpTokenBuyerUnauthorized(FeatureBitset features)
+    {
+        testcase("Buyer loses its authorization for the LPToken's pool");
+        using namespace jtx;
+        using namespace directed_offer;
+
+        {
+            Env env{*this, features};
+            LpParties const p;
+            AMM const amm = makeEurPool(env, p);
+            Issue const lpIssue = amm.lptIssue();
+            auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+            STAmount const pooled{amm.tokens(), lpIssue};
+
+            authorizeEur(env, p, p.alice);
+            env.trust(lp(1'000'000), p.alice);
+            env.close();
+
+            auto const seq = env.seq(p.alice);
+            env(create(p.alice, p.usd(10), lpIssue, {{p.usd(1), lp(100)}}),
+                Counterparties({p.bob}));
+            env.close();
+            Deal const deal{p.alice, p.bob, keylet(p.alice, seq), p.usd.asset(), Asset{lpIssue}};
+            auto const buy = [&] { return accept(p.bob, deal.offer.key, p.usd(4)); };
+            expectOffer(env, deal.offer, p.usd(10));
+
+            // bob removes his EUR line, empty because he pooled all of it,
+            // and his authorization with it. alice is authorized throughout.
+            env(trust(p.bob, p.eur(0)));
+            env.close();
+            BEAST_EXPECT(!env.le(keylet::trustLine(p.bob.id(), p.eur.issue())));
+            expectLpAuth(env, p.bob, lpIssue, tecNO_LINE);
+            expectLpAuth(env, p.alice, lpIssue, tesSUCCESS);
+            refused(env, deal, tecNO_LINE, buy());
+
+            // A line he opens again is not authorized.
+            env(trust(p.bob, p.eur(100'000)));
+            env.close();
+            expectLpAuth(env, p.bob, lpIssue, tecNO_AUTH);
+            refused(env, deal, tecNO_AUTH, buy());
+
+            // He held every LPToken all along: what stopped him was the
+            // pool's authorization, not his funds.
+            env.require(Balance(p.bob, pooled));
+            env.require(Balance(p.alice, lp(0)));
+
+            // Once the issuer authorizes the new line the same purchase
+            // settles.
+            env(trust(p.bank, p.eur(0), p.bob, tfSetfAuth));
+            env.close();
+            expectLpAuth(env, p.bob, lpIssue, tesSUCCESS);
+            env(buy());
+            env.close();
+            env.require(Balance(p.alice, lp(400)));
+            env.require(Balance(p.bob, pooled - lp(400)));
+            env.require(Balance(p.bob, p.usd(4)));
+            expectOffer(env, deal.offer, p.usd(6));
+        }
+
+        // An MPT can only be an AMM pool asset once featureMPTokensV2 is
+        // enabled.
+        if (!features[featureMPTokensV2])
+            return;
+
+        Env env{*this, features};
+        MptPool s{env, true};
+        Issue const lpIssue = s.amm->lptIssue();
+        auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+        STAmount const pooled{s.amm->tokens(), lpIssue};
+        env.trust(lp(1'000'000), s.alice);
+        env.close();
+
+        auto const seq = env.seq(s.alice);
+        env(create(s.alice, s.usd(10), lpIssue, {{s.usd(1), lp(100)}}), Counterparties({s.bob}));
+        env.close();
+        Deal const deal{s.alice, s.bob, keylet(s.alice, seq), s.usd.asset(), Asset{lpIssue}};
+        auto const buy = [&] { return accept(s.bob, deal.offer.key, s.usd(4)); };
+        expectOffer(env, deal.offer, s.usd(10));
+
+        // The issuer of the pool's BTC de-authorizes the buyer.
+        s.btc.authorize({.account = s.gw, .holder = s.bob, .flags = tfMPTUnauthorize});
+        expectLpAuth(env, s.bob, lpIssue, tecNO_AUTH);
+        expectLpAuth(env, s.alice, lpIssue, tesSUCCESS);
+        refused(env, deal, tecNO_AUTH, buy());
+        env.require(Balance(s.bob, pooled));
+        env.require(Balance(s.alice, lp(0)));
+
+        // Authorized again, he buys.
+        s.btc.authorize({.account = s.gw, .holder = s.bob});
+        expectLpAuth(env, s.bob, lpIssue, tesSUCCESS);
+        env(buy());
+        env.close();
+        env.require(Balance(s.alice, lp(400)));
+        env.require(Balance(s.bob, pooled - lp(400)));
+        env.require(Balance(s.bob, s.usd(4)));
+        expectOffer(env, deal.offer, s.usd(6));
+    }
+
+    // An LPToken cannot be locked, so it cannot be the sold asset or a bid's
+    // payment. Both go through the token-escrow lock check, which refuses an
+    // IOU whose issuer has not set lsfAllowTrustLineLocking with
+    // tecNO_PERMISSION, and an AMM account cannot submit the AccountSet that
+    // would set it. The holder here is authorized for both pool assets, so
+    // nothing else is in the way.
+    void
+    testLpTokenCannotBeLocked(FeatureBitset features)
+    {
+        testcase("An LPToken cannot be sold or bid");
+        using namespace jtx;
+        using namespace directed_offer;
+
+        Env env{*this, features};
+        LpParties const p;
+        AMM const amm = makeEurPool(env, p);
+        Issue const lpIssue = amm.lptIssue();
+        auto const lp = [&](int value) { return STAmount{lpIssue, value}; };
+        STAmount const pooled{amm.tokens(), lpIssue};
+
+        authorizeEur(env, p, p.alice);
+        env.trust(lp(1'000'000), p.alice);
+        env.close();
+        expectLpAuth(env, p.alice, lpIssue, tesSUCCESS);
+        expectLpAuth(env, p.bob, lpIssue, tesSUCCESS);
+        {
+            auto const sleAmm = env.le(keylet::account(amm.ammAccount()));
+            if (!BEAST_EXPECT(sleAmm))
+                return;
+            BEAST_EXPECT(!sleAmm->isFlag(lsfAllowTrustLineLocking));
+        }
+
+        // The sold asset: bob offers alice 100 of his LPTokens for XRP.
+        refused(
+            env,
+            nextOffer(env, p.bob, p.alice, Asset{lpIssue}, Asset{xrpIssue()}),
+            tecNO_PERMISSION,
+            create(p.bob, lp(100), xrpIssue(), {{lp(1), XRP(1)}}),
+            Counterparties({p.alice}));
+        env.require(Balance(p.bob, pooled));
+
+        // A bid: alice's offer is priced in the LPToken, and bob bids 300
+        // LPTokens for 4 USD.
+        auto const seq = env.seq(p.alice);
+        env(create(p.alice, p.usd(10), lpIssue, {{p.usd(1), lp(100)}}), Counterparties({p.bob}));
+        env.close();
+        Deal const deal{p.alice, p.bob, keylet(p.alice, seq), p.usd.asset(), Asset{lpIssue}};
+        expectOffer(env, deal.offer, p.usd(10));
+
+        auto const bidSeq = env.seq(p.bob);
+        refused(env, deal, tecNO_PERMISSION, counter(p.bob, deal.offer.key, p.usd(4), lp(300)));
+        BEAST_EXPECT(!env.le(counterKeylet(p.bob, bidSeq)));
+        env.require(Balance(p.bob, pooled));
+
+        // The same buyer still buys at the tier price, which locks nothing.
+        env(accept(p.bob, deal.offer.key, p.usd(4)));
+        env.close();
+        env.require(Balance(p.alice, lp(400)));
+        env.require(Balance(p.bob, pooled - lp(400)));
+        env.require(Balance(p.bob, p.usd(4)));
+        expectOffer(env, deal.offer, p.usd(6));
+    }
+
     void
     testWithFeats(FeatureBitset features)
     {
@@ -2143,6 +2918,12 @@ class DirectedOfferControls_test : public beast::unit_test::Suite
         testMptCapabilityWithdrawn(features);
         testAcceptPaymentIouRequireAuth(features);
         testSameCurrencyBuyerFreeze(features);
+        testSameCurrencyFreezeInvariant(features);
+        testLpTokenPayment(features);
+        testCreateLpTokenUnauthorized(features);
+        testAcceptLpTokenSellerUnauthorized(features);
+        testAcceptLpTokenBuyerUnauthorized(features);
+        testLpTokenCannotBeLocked(features);
     }
 
 public:

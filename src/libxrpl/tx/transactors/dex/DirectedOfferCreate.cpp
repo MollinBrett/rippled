@@ -6,6 +6,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/DirectedOfferEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/DirectedOfferHelpers.h>
@@ -94,15 +95,12 @@ DirectedOfferCreate::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
+    // The engine's own preflight has already refused an element that is not
+    // the object its array declares (isArrayElementOkay), here and for
+    // Counterparties below.
     std::optional<STAmount> previousMin;
     for (auto const& tier : tiers)
     {
-        if (tier.getFName() != sfPriceTier)
-        {
-            JLOG(ctx.j.debug()) << "Malformed transaction: price tier is not a PriceTier.";
-            return temMALFORMED;
-        }
-
         STAmount const minQuantity = tier[sfMinQuantity];
         STAmount const unitPrice = tier[sfUnitPrice];
 
@@ -161,13 +159,6 @@ DirectedOfferCreate::preflight(PreflightContext const& ctx)
         std::set<AccountID> seen;
         for (auto const& counterparty : counterparties)
         {
-            if (counterparty.getFName() != sfCounterpartyEntry)
-            {
-                JLOG(ctx.j.debug())
-                    << "Malformed transaction: counterparty is not a CounterpartyEntry.";
-                return temMALFORMED;
-            }
-
             AccountID const account = counterparty[sfAccount];
             if (account == beast::kZero)
             {
@@ -290,7 +281,7 @@ DirectedOfferCreate::preclaim(PreclaimContext const& ctx)
 TER
 DirectedOfferCreate::doApply()
 {
-    auto const sle = view().peek(keylet::account(accountID_));
+    AccountRootEntryW sle(accountID_, view(), j_);
     if (!sle)
     {
         // LCOV_EXCL_START
@@ -306,7 +297,7 @@ DirectedOfferCreate::doApply()
 
     DirectedOfferEntryW offer(accountID_, ctx_.tx.getSeqProxy(), view(), j_);
     Keylet const offerKeylet = offer.keylet();
-    offer.newSLE();
+    offer.newSle();
     offer->at(sfAccount) = accountID_;
     offer->at(sfSequence) = ctx_.tx.getSeqProxy().value();
     offer->at(sfAmount) = amount;
@@ -317,7 +308,7 @@ DirectedOfferCreate::doApply()
         offer->setFieldArray(sfCounterparties, ctx_.tx.getFieldArray(sfCounterparties));
     offer->at(~sfDomainID) = ctx_.tx[~sfDomainID];
     offer->at(~sfExpiration) = ctx_.tx[~sfExpiration];
-    offer.insert();
+    offer.insertIntoView();
 
     {
         auto const page = view().dirInsert(
@@ -332,9 +323,9 @@ DirectedOfferCreate::doApply()
         !isTesSuccess(ter))
         return ter;  // LCOV_EXCL_LINE
 
-    increaseOwnerCount(ctx_.getApplyViewContext(), sle, 1, j_);
+    sle.increaseOwnerCount(ctx_.getApplyViewContext(), 1);
     addSponsorToLedgerEntry(ctx_.getApplyViewContext(), offer.mutableRawSle());
-    view().update(sle);
+    sle.updateInView();
     return tesSUCCESS;
 }
 

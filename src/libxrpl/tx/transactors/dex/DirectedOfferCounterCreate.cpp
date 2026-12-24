@@ -6,6 +6,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/DirectedOfferCounterEntry.h>
 #include <xrpl/ledger/entries/DirectedOfferEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
@@ -166,7 +167,7 @@ DirectedOfferCounterCreate::preclaim(PreclaimContext const& ctx)
 TER
 DirectedOfferCounterCreate::doApply()
 {
-    auto const sle = view().peek(keylet::account(accountID_));
+    AccountRootEntryW sle(accountID_, view(), j_);
     if (!sle)
     {
         // LCOV_EXCL_START
@@ -192,7 +193,7 @@ DirectedOfferCounterCreate::doApply()
 
     DirectedOfferCounterEntryW counter(accountID_, ctx_.tx.getSeqProxy(), view(), j_);
     Keylet const counterKeylet = counter.keylet();
-    counter.newSLE();
+    counter.newSle();
     counter->at(sfAccount) = accountID_;
     counter->at(sfDestination) = seller;
     counter->at(sfSequence) = ctx_.tx.getSeqProxy().value();
@@ -200,7 +201,7 @@ DirectedOfferCounterCreate::doApply()
     counter->at(sfQuantity) = ctx_.tx[sfQuantity];
     counter->at(sfAmount) = amount;
     counter->at(~sfExpiration) = ctx_.tx[~sfExpiration];
-    counter.insert();
+    counter.insertIntoView();
 
     {
         auto const page = view().dirInsert(
@@ -225,9 +226,9 @@ DirectedOfferCounterCreate::doApply()
         !isTesSuccess(ter))
         return ter;  // LCOV_EXCL_LINE
 
-    increaseOwnerCount(ctx_.getApplyViewContext(), sle, 1, j_);
+    sle.increaseOwnerCount(ctx_.getApplyViewContext(), 1);
     addSponsorToLedgerEntry(ctx_.getApplyViewContext(), counter.mutableRawSle());
-    view().update(sle);
+    sle.updateInView();
     return tesSUCCESS;
 }
 

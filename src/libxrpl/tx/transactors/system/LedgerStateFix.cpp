@@ -1,7 +1,9 @@
 #include <xrpl/tx/transactors/system/LedgerStateFix.h>
 
 #include <xrpl/beast/utility/Journal.h>
+#include <xrpl/beast/utility/Zero.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/NFTokenHelpers.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Feature.h>
@@ -81,6 +83,12 @@ LedgerStateFix::preflight(PreflightContext const& ctx)
     if (!ctx.tx.isFieldPresent(*expectedField) || hasUnexpectedFixField(ctx.tx, *expectedField))
         return temINVALID;
 
+    // A zero BookDirectory can never identify a ledger entry. With fixCleanup3_5_0, reject it here
+    // so preclaim doesn't read a zero key.
+    if (fixType == FixType::BookExchangeRate && ctx.rules.enabled(fixCleanup3_5_0) &&
+        ctx.tx[sfBookDirectory] == beast::kZero)
+        return temINVALID;
+
     return tesSUCCESS;
 }
 
@@ -98,7 +106,7 @@ LedgerStateFix::preclaim(PreclaimContext const& ctx)
     if (static_cast<FixType>(ctx.tx[sfLedgerFixType]) == FixType::NfTokenPageLink)
     {
         AccountID const owner{ctx.tx[sfOwner]};
-        if (!ctx.view.read(keylet::account(owner)))
+        if (!AccountRootEntryR(owner, ctx.view))
             return tecOBJECT_NOT_FOUND;
 
         return tesSUCCESS;

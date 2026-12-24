@@ -52,7 +52,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_UINT256::type::value_type>
+    protocol_autogen::Optional<SF_UINT256::Type::ValueType>
     getDirectedOfferID() const
     {
         if (hasDirectedOfferID())
@@ -79,7 +79,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_AMOUNT::type::value_type>
+    protocol_autogen::Optional<SF_AMOUNT::Type::ValueType>
     getQuantity() const
     {
         if (hasQuantity())
@@ -106,7 +106,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_AMOUNT::type::value_type>
+    protocol_autogen::Optional<SF_AMOUNT::Type::ValueType>
     getSendMax() const
     {
         if (hasSendMax())
@@ -132,7 +132,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_UINT256::type::value_type>
+    protocol_autogen::Optional<SF_UINT256::Type::ValueType>
     getDirectedOfferCounterID() const
     {
         if (hasDirectedOfferCounterID())
@@ -170,9 +170,9 @@ public:
      * @param sequence Optional sequence number for the transaction.
      * @param fee Optional fee for the transaction.
      */
-    DirectedOfferAcceptBuilder(SF_ACCOUNT::type::value_type account,
-                    std::optional<SF_UINT32::type::value_type> sequence = std::nullopt,
-                    std::optional<SF_AMOUNT::type::value_type> fee = std::nullopt
+    DirectedOfferAcceptBuilder(SF_ACCOUNT::Type::ValueType account,
+                    std::optional<SF_UINT32::Type::ValueType> sequence = std::nullopt,
+                    std::optional<SF_AMOUNT::Type::ValueType> fee = std::nullopt
 )
         : TransactionBuilderBase<DirectedOfferAcceptBuilder>(ttDIRECTED_OFFER_ACCEPT, account, sequence, fee)
     {
@@ -201,7 +201,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferAcceptBuilder&
-    setDirectedOfferID(std::decay_t<typename SF_UINT256::type::value_type> const& value)
+    setDirectedOfferID(std::decay_t<typename SF_UINT256::Type::ValueType> const& value)
     {
         object_[sfDirectedOfferID] = value;
         return *this;
@@ -213,7 +213,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferAcceptBuilder&
-    setQuantity(std::decay_t<typename SF_AMOUNT::type::value_type> const& value)
+    setQuantity(std::decay_t<typename SF_AMOUNT::Type::ValueType> const& value)
     {
         object_[sfQuantity] = value;
         return *this;
@@ -225,7 +225,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferAcceptBuilder&
-    setSendMax(std::decay_t<typename SF_AMOUNT::type::value_type> const& value)
+    setSendMax(std::decay_t<typename SF_AMOUNT::Type::ValueType> const& value)
     {
         object_[sfSendMax] = value;
         return *this;
@@ -236,7 +236,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferAcceptBuilder&
-    setDirectedOfferCounterID(std::decay_t<typename SF_UINT256::type::value_type> const& value)
+    setDirectedOfferCounterID(std::decay_t<typename SF_UINT256::Type::ValueType> const& value)
     {
         object_[sfDirectedOfferCounterID] = value;
         return *this;

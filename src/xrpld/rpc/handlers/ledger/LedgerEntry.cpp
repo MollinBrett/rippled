@@ -926,7 +926,8 @@ doLedgerEntry(rpc::JsonContext& context)
 #pragma push_macro("LEDGER_ENTRY")
 #undef LEDGER_ENTRY
 
-#define LEDGER_ENTRY(tag, value, name, rpcName, fields) {jss::rpcName, parse##name, tag},
+#define LEDGER_ENTRY(tag, value, name, rpcName, deletionBlocker, fields) \
+    {jss::rpcName, parse##name, tag},
 
 #include <xrpl/protocol/detail/ledger_entries.macro>
 

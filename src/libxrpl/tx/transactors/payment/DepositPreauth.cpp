@@ -4,6 +4,7 @@
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/core/ServiceRegistry.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/DepositPreauthEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/CredentialHelpers.h>
@@ -23,7 +24,6 @@
 #include <xrpl/tx/Transactor.h>
 
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -104,11 +104,11 @@ DepositPreauth::preclaim(PreclaimContext const& ctx)
     {
         // Verify that the Authorize account is present in the ledger.
         AccountID const auth{ctx.tx[sfAuthorize]};
-        auto const sleAuth = ctx.view.read(keylet::account(auth));
+        auto const sleAuth = AccountRootEntryR(auth, ctx.view);
         if (!sleAuth)
             return tecNO_TARGET;
 
-        if (ctx.view.rules().enabled(fixCleanup3_3_0) && isPseudoAccount(sleAuth))
+        if (ctx.view.rules().enabled(fixCleanup3_3_0) && sleAuth.isPseudoAccount())
         {
             JLOG(ctx.j.debug()) << "Authorized account is a pseudo-account.";
             return tecPSEUDO_ACCOUNT;
@@ -144,14 +144,15 @@ DepositPreauth::preclaim(PreclaimContext const& ctx)
         if (DepositPreauthEntryR(account, sorted, ctx.view))
             return tecDUPLICATE;
     }
-    else if (ctx.tx.isFieldPresent(sfUnauthorizeCredentials))
+    else if (
+        ctx.tx.isFieldPresent(sfUnauthorizeCredentials) &&
+        !DepositPreauthEntryR(
+            account,
+            credentials::makeSorted(ctx.tx.getFieldArray(sfUnauthorizeCredentials)),
+            ctx.view))
     {
         // Verify that the Preauth entry is in the ledger.
-        if (!DepositPreauthEntryR(
-                account,
-                credentials::makeSorted(ctx.tx.getFieldArray(sfUnauthorizeCredentials)),
-                ctx.view))
-            return tecNO_ENTRY;
+        return tecNO_ENTRY;
     }
     return tesSUCCESS;
 }
@@ -162,15 +163,15 @@ DepositPreauth::doApply()
     auto const applyViewContext = ctx_.getApplyViewContext();
     if (ctx_.tx.isFieldPresent(sfAuthorize))
     {
-        auto const sleOwner = view().peek(keylet::account(accountID_));
+        AccountRootEntryW sleOwner(accountID_, view(), j_);
         if (!sleOwner)
             return {tefINTERNAL};
 
         // A preauth counts against the reserve of the issuing account, but we
         // check the starting balance because we want to allow dipping into the
         // reserve to pay fees.
-        if (auto const ret = checkReserve(
-                applyViewContext, sleOwner, preFeeBalance_, {.ownerCountDelta = 1}, j_);
+        if (auto const ret =
+                sleOwner.checkReserve(applyViewContext, preFeeBalance_, {.ownerCountDelta = 1});
             !isTesSuccess(ret))
             return ret;
 
@@ -178,11 +179,11 @@ DepositPreauth::doApply()
         // Create and populate the Preauth entry.
         AccountID const auth{ctx_.tx[sfAuthorize]};
         DepositPreauthEntryW entryPreauth(accountID_, auth, view(), j_);
-        entryPreauth.newSLE();
+        entryPreauth.newSle();
 
         entryPreauth->setAccountID(sfAccount, accountID_);
         entryPreauth->setAccountID(sfAuthorize, auth);
-        entryPreauth.insert();
+        entryPreauth.insertIntoView();
 
         auto const page = view().dirInsert(
             keylet::ownerDir(accountID_), entryPreauth.keylet(), describeOwnerDir(accountID_));
@@ -196,7 +197,7 @@ DepositPreauth::doApply()
         entryPreauth->setFieldU64(sfOwnerNode, *page);
 
         // If we succeeded, the new entry counts against the creator's reserve.
-        increaseOwnerCount(applyViewContext, sleOwner, 1, j_);
+        sleOwner.increaseOwnerCount(applyViewContext, 1);
         addSponsorToLedgerEntry(applyViewContext, entryPreauth.mutableRawSle());
     }
     else if (ctx_.tx.isFieldPresent(sfUnauthorize))
@@ -207,15 +208,15 @@ DepositPreauth::doApply()
     }
     else if (ctx_.tx.isFieldPresent(sfAuthorizeCredentials))
     {
-        auto const sleOwner = view().peek(keylet::account(accountID_));
+        AccountRootEntryW sleOwner(accountID_, view(), j_);
         if (!sleOwner)
             return tefINTERNAL;  // LCOV_EXCL_LINE
 
         // A preauth counts against the reserve of the issuing account, but we
         // check the starting balance because we want to allow dipping into the
         // reserve to pay fees.
-        if (auto const ret = checkReserve(
-                applyViewContext, sleOwner, preFeeBalance_, {.ownerCountDelta = 1}, j_);
+        if (auto const ret =
+                sleOwner.checkReserve(applyViewContext, preFeeBalance_, {.ownerCountDelta = 1});
             !isTesSuccess(ret))
             return ret;
 
@@ -234,14 +235,14 @@ DepositPreauth::doApply()
         }
 
         DepositPreauthEntryW entryPreauth(accountID_, sortedTX, view(), j_);
-        entryPreauth.newSLE();
+        entryPreauth.newSle();
         if (!entryPreauth)
             return tefINTERNAL;  // LCOV_EXCL_LINE
 
         entryPreauth->setAccountID(sfAccount, accountID_);
         entryPreauth->peekFieldArray(sfAuthorizeCredentials) = std::move(sortedLE);
 
-        entryPreauth.insert();
+        entryPreauth.insertIntoView();
 
         auto const page = view().dirInsert(
             keylet::ownerDir(accountID_), entryPreauth.keylet(), describeOwnerDir(accountID_));
@@ -255,7 +256,7 @@ DepositPreauth::doApply()
         entryPreauth->setFieldU64(sfOwnerNode, *page);
 
         // If we succeeded, the new entry counts against the creator's reserve.
-        increaseOwnerCount(applyViewContext, sleOwner, 1, j_);
+        sleOwner.increaseOwnerCount(applyViewContext, 1);
         addSponsorToLedgerEntry(applyViewContext, entryPreauth.mutableRawSle());
     }
     else if (ctx_.tx.isFieldPresent(sfUnauthorizeCredentials))
@@ -290,13 +291,13 @@ DepositPreauth::removeFromLedger(ApplyView& view, UInt256 const& preauthIndex, b
     }
 
     // If we succeeded, update the DepositPreauth owner's reserve.
-    auto const sleOwner = view.peek(keylet::account(account));
+    AccountRootEntryW sleOwner(account, view, j);
     if (!sleOwner)
         return tefINTERNAL;  // LCOV_EXCL_LINE
 
-    decreaseOwnerCountForObject(view, sleOwner, slePreauth.mutableRawSle(), 1, j);
+    decreaseOwnerCountForObject(sleOwner, slePreauth.mutableRawSle(), 1);
     // Remove DepositPreauth from ledger.
-    slePreauth.erase();
+    slePreauth.eraseFromView();
 
     return tesSUCCESS;
 }

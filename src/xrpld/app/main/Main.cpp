@@ -1,3 +1,4 @@
+// cspell:words ledgerfile
 #include <xrpld/app/main/Application.h>
 #include <xrpld/core/Config.h>
 #include <xrpld/core/TimeKeeper.h>
@@ -8,6 +9,7 @@
 #include <xrpl/basics/SlabAllocator.h>
 #include <xrpl/basics/StringUtilities.h>
 #include <xrpl/basics/base_uint.h>
+#include <xrpl/basics/chrono.h>
 #include <xrpl/beast/core/CurrentThreadName.h>
 #include <xrpl/beast/net/IPEndpoint.h>
 #include <xrpl/beast/unit_test/suite_info.h>
@@ -26,12 +28,14 @@
 #include <boost/process/v1/child.hpp>  // IWYU pragma: keep
 #include <boost/process/v1/exe.hpp>
 #include <boost/program_options/options_description.hpp>
+#include <boost/program_options/parsers.hpp>
 #include <boost/program_options/positional_options.hpp>
 #include <boost/program_options/value_semantic.hpp>
 #include <boost/program_options/variables_map.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -126,6 +130,37 @@ adjustDescriptorLimit(int needed, beast::Journal j)
     return true;
 }
 
+// LCOV_EXCL_START
+/**
+ * Checks that the system clock reports a time that network time can
+ * represent.
+ *
+ * Once the server is running, TimeKeeper::now() treats a system clock
+ * outside that range as a fatal error. This check has to pass before
+ * anything that could read the time is built, so that a clock which is
+ * already out of range is reported here instead.
+ *
+ * @param j The journal to report an out-of-range clock to.
+ * @return true if the system clock is within the range of NetClock.
+ */
+bool
+checkSystemClock(beast::Journal j)
+{
+    auto const now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    auto const earliest = NetClock::to_sys(NetClock::time_point::min());
+    auto const latest = NetClock::to_sys(NetClock::time_point::max());
+
+    if (now < earliest || now > latest)
+    {
+        JLOG(j.fatal()) << "The system clock reports the time as '" << to_string(now)
+                        << "'. Valid system clock times are between " << to_string(earliest)
+                        << " and " << to_string(latest) << ".";
+        return false;
+    }
+
+    return true;
+}
+
 void
 printHelp(po::options_description const& desc)
 {
@@ -192,6 +227,7 @@ printHelp(po::options_description const& desc)
                  "     version\n"
                  "     wallet_propose [<passphrase>]\n";
 }
+// LCOV_EXCL_STOP
 
 //------------------------------------------------------------------------------
 
@@ -370,7 +406,6 @@ run(int argc, char* const* argv)
     }
 
     // Set up option parsing.
-    //
     po::options_description gen("General Options");
     gen.add_options()("conf", po::value<std::string>(), "Specify the configuration file.")(
         "debug", "Enable normally suppressed debug logging")("help,h", "Display this message.")(
@@ -531,7 +566,6 @@ run(int argc, char* const* argv)
 #else
     // Run the unit tests if requested.
     // The unit tests will exit the application with an appropriate return code.
-    //
     if (vm.contains("unittest"))
     {
         std::string argument;
@@ -574,9 +608,17 @@ run(int argc, char* const* argv)
 
     auto const configFile = vm.contains("conf") ? vm["conf"].as<std::string>() : std::string();
 
-    // config file, quiet flag.
-    config->setup(
-        configFile, vm.contains("quiet"), vm.contains("silent"), vm.contains("standalone"));
+    // Reading the config file throws for a value the server rejects.
+    try
+    {
+        config->setup(
+            configFile, vm.contains("quiet"), vm.contains("silent"), vm.contains("standalone"));
+    }
+    catch (std::exception const& e)
+    {
+        std::cerr << "xrpld: startup failed: " << e.what() << std::endl;
+        return 1;
+    }
 
     if (vm.contains("vacuum"))
     {
@@ -649,8 +691,7 @@ run(int argc, char* const* argv)
         config->startUp = StartUpType::Fresh;
     }
 
-    if (vm.contains("import"))
-        config->doImport = true;
+    config->doImport = vm.contains("import");
 
     if (vm.contains("ledger"))
     {
@@ -804,11 +845,27 @@ run(int argc, char* const* argv)
         if (vm.contains("debug"))
             setDebugLogSink(logs->makeSink("Debug", beast::Severity::Trace));
 
-        auto app =
-            makeApplication(std::move(config), std::move(logs), std::make_unique<TimeKeeper>());
-
-        if (!app->setup(vm))
+        // This comes before the application is built: nothing that holds
+        // the TimeKeeper exists yet, so nothing can have read the time.
+        if (!checkSystemClock(logs->journal("Application")))
             return -1;
+
+        // Building the application and setting it up both throw for a
+        // config section they reject, and for a store they cannot open.
+        std::unique_ptr<Application> app;
+        try
+        {
+            app =
+                makeApplication(std::move(config), std::move(logs), std::make_unique<TimeKeeper>());
+
+            if (!app->setup(vm))
+                return -1;
+        }
+        catch (std::exception const& e)
+        {
+            std::cerr << "xrpld: startup failed: " << e.what() << std::endl;
+            return 1;
+        }
 
         // With our configuration parsed, ensure we have
         // enough file descriptors available:

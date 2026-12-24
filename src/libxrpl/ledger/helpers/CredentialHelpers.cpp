@@ -7,6 +7,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/DepositPreauthEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/protocol/AccountID.h>
@@ -36,7 +37,7 @@ namespace xrpl {
 namespace credentials {
 
 bool
-checkExpired(SLE const& sleCredential, NetClock::time_point const& closed)
+checkExpired(SLE const& sleCredential, NetClock::TimePoint const& closed)
 {
     std::uint32_t const exp =
         sleCredential[~sfExpiration].value_or(std::numeric_limits<std::uint32_t>::max());
@@ -64,7 +65,7 @@ removeExpired(ApplyView& view, STVector256 const& arr, beast::Journal const j)
         {
             JLOG(j.trace()) << "Credentials are expired. Cred: " << sleCred->getText();
             // delete expired credentials even if the transaction failed
-            auto const err = deleteSLE(view, sleCred, j);
+            auto const err = deleteSLE(view, sleCred, j, {.eraseMode = EraseMode::Persistent});
             if (view.rules().enabled(fixCleanup3_1_3) && !isTesSuccess(err))
                 return std::unexpected(err);
             foundExpired = true;
@@ -75,14 +76,14 @@ removeExpired(ApplyView& view, STVector256 const& arr, beast::Journal const j)
 }
 
 TER
-deleteSLE(ApplyView& view, SLE::Ref sleCredential, beast::Journal j)
+deleteSLE(ApplyView& view, SLE::Ref sleCredential, beast::Journal j, DeleteSLEOptions options)
 {
     if (!sleCredential)
         return tecNO_ENTRY;
 
     auto const delSLE = [&view, &sleCredential, j](
                             AccountID const& account, SField const& node, bool isOwner) -> TER {
-        auto const sleAccount = view.peek(keylet::account(account));
+        AccountRootEntryW sleAccount(account, view, j);
         if (!sleAccount)
         {
             // LCOV_EXCL_START
@@ -102,7 +103,7 @@ deleteSLE(ApplyView& view, SLE::Ref sleCredential, beast::Journal j)
         }
 
         if (isOwner)
-            decreaseOwnerCountForObject(view, sleAccount, sleCredential, 1, j);
+            decreaseOwnerCountForObject(sleAccount, sleCredential, 1);
 
         return tesSUCCESS;
     };
@@ -123,7 +124,14 @@ deleteSLE(ApplyView& view, SLE::Ref sleCredential, beast::Journal j)
     }
 
     // Remove object from ledger
-    view.erase(sleCredential);
+    if (options.eraseMode == EraseMode::Persistent)
+    {
+        view.erasePersistent(sleCredential);
+    }
+    else
+    {
+        view.erase(sleCredential);
+    }
 
     return tesSUCCESS;
 }
@@ -250,7 +258,7 @@ TER
 authorizedDepositPreauth(ReadView const& view, STVector256 const& credIDs, AccountID const& dst)
 {
     std::set<std::pair<AccountID, Slice>> sorted;
-    std::vector<SLE::const_pointer> lifeExtender;
+    std::vector<SLE::ConstPointer> lifeExtender;
     lifeExtender.reserve(credIDs.size());
     for (auto const& h : credIDs)
     {
@@ -374,7 +382,7 @@ checkDepositPreauth(
     ReadView const& view,
     AccountID const& src,
     AccountID const& dst,
-    SLE::ConstRef sleDst,
+    AccountRootEntryR const& dstAccount,
     beast::Journal j)
 {
     // If depositPreauth is enabled, then an account that requires
@@ -383,17 +391,14 @@ checkDepositPreauth(
     //  2. If src is deposit preauthorized by dst (either by account or by
     //  credentials).
 
-    if (sleDst && ((sleDst->getFlags() & lsfDepositAuth) != 0u))
+    if (dstAccount && dstAccount->isFlag(lsfDepositAuth))
     {
-        if (src != dst)
+        if (src != dst && !DepositPreauthEntryR(dst, src, view))
         {
-            if (!DepositPreauthEntryR(dst, src, view))
-            {
-                return !tx.isFieldPresent(sfCredentialIDs)
-                    ? tecNO_PERMISSION
-                    : credentials::authorizedDepositPreauth(
-                          view, tx.getFieldV256(sfCredentialIDs), dst);
-            }
+            return !tx.isFieldPresent(sfCredentialIDs)
+                ? tecNO_PERMISSION
+                : credentials::authorizedDepositPreauth(
+                      view, tx.getFieldV256(sfCredentialIDs), dst);
         }
     }
 
@@ -422,13 +427,13 @@ verifyDepositPreauth(
     ApplyView& view,
     AccountID const& src,
     AccountID const& dst,
-    SLE::ConstRef sleDst,
+    AccountRootEntryR const& dstAccount,
     beast::Journal j)
 {
     if (auto const err = cleanupExpiredCredentials(tx, view, j); !isTesSuccess(err))
         return err;
 
-    return checkDepositPreauth(tx, view, src, dst, sleDst, j);
+    return checkDepositPreauth(tx, view, src, dst, dstAccount, j);
 }
 
 }  // namespace xrpl

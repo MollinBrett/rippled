@@ -4,7 +4,6 @@
 #include <test/jtx/TestHelpers.h>
 #include <test/jtx/acctdelete.h>
 #include <test/jtx/amount.h>
-#include <test/jtx/fee.h>
 #include <test/jtx/flags.h>
 #include <test/jtx/multisign.h>
 #include <test/jtx/owners.h>
@@ -319,7 +318,65 @@ private:
             oracle.set(
                 UpdateArg{
                     .series = {{"XRP", "USD", 740, 1}},
-                    .lastUpdateTime = static_cast<int>(kEpochOffset.count() - 1),
+                    .lastUpdateTime = static_cast<int>(
+                        NetClock::to_sys(NetClock::time_point{}).time_since_epoch().count() - 1),
+                    .fee = baseFee,
+                    .err = Ter(tecINVALID_UPDATE_TIME),
+                });
+        }
+
+        {
+            // The edges of the LastUpdateTime window: a time exactly 300s
+            // (kMaxLastUpdateTimeDelta) either side of the last close time
+            // is accepted, and a time one second further out is not.
+            //
+            // What is checked is the result of applying the transaction to
+            // the open ledger, which reports the close time of the last
+            // closed ledger. Oracle::set() then closes the ledger, and the
+            // closing ledger applies the transaction again with a close
+            // time that is one resolution later, so the LastUpdateTime the
+            // oracle ends up with is not checked here.
+            using namespace std::chrono;
+            Env env(*this);
+            auto const baseFee = static_cast<int>(env.current()->fees().base.drops());
+            auto const closeTime = [&] {
+                return duration_cast<seconds>(
+                           env.current()->header().closeTime.time_since_epoch() - 10'000s)
+                    .count();
+            };
+            env.fund(XRP(1'000), owner);
+            Oracle oracle(env, {.owner = owner, .fee = baseFee});
+            BEAST_EXPECT(oracle.exists());
+            // Move the close time on, so that the times used below are all
+            // later than the LastUpdateTime the oracle was created with.
+            env.close(seconds(400));
+            // The last close time - 301s
+            oracle.set(
+                UpdateArg{
+                    .series = {{"XRP", "USD", 740, 1}},
+                    .lastUpdateTime = static_cast<std::uint32_t>(closeTime() - 301),
+                    .fee = baseFee,
+                    .err = Ter(tecINVALID_UPDATE_TIME),
+                });
+            // The last close time - 300s
+            oracle.set(
+                UpdateArg{
+                    .series = {{"XRP", "USD", 740, 1}},
+                    .lastUpdateTime = static_cast<std::uint32_t>(closeTime() - 300),
+                    .fee = baseFee,
+                });
+            // The last close time + 300s
+            oracle.set(
+                UpdateArg{
+                    .series = {{"XRP", "USD", 740, 1}},
+                    .lastUpdateTime = static_cast<std::uint32_t>(closeTime() + 300),
+                    .fee = baseFee,
+                });
+            // The last close time + 301s
+            oracle.set(
+                UpdateArg{
+                    .series = {{"XRP", "USD", 740, 1}},
+                    .lastUpdateTime = static_cast<std::uint32_t>(closeTime() + 301),
                     .fee = baseFee,
                     .err = Ter(tecINVALID_UPDATE_TIME),
                 });
@@ -562,7 +619,6 @@ private:
             auto const baseFee = static_cast<int>(env.current()->fees().base.drops());
 
             auto const alice = Account("alice");
-            auto const acctDelFee{drops(env.current()->fees().increment)};
             env.fund(XRP(1'000), owner);
             env.fund(XRP(1'000), alice);
             Oracle const oracle(
@@ -582,7 +638,7 @@ private:
             auto const hash = env.closed()->header().hash;
             for (int i = 0; i < 256; ++i)
                 env.close();
-            env(acctdelete(owner, alice), Fee(acctDelFee));
+            env(acctdelete(owner, alice));
             env.close();
             BEAST_EXPECT(!oracle.exists());
             BEAST_EXPECT(!oracle1.exists());

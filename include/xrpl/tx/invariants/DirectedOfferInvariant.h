@@ -20,14 +20,14 @@ struct DirectedOfferChange
     /**
      * The entry before the transaction; null when the transaction created it.
      */
-    SLE::const_pointer before;
+    SLE::ConstPointer before;
 
     /**
      * The entry as the transaction left it. For a deleted entry this is the
      * erased SLE, whose fields may have been written before the erase, so its
      * values say nothing about what was stored.
      */
-    SLE::const_pointer after;
+    SLE::ConstPointer after;
 
     /**
      * Whether the transaction erased the entry.

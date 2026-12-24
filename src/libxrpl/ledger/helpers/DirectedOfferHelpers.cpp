@@ -6,6 +6,8 @@
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
 #include <xrpl/ledger/helpers/EscrowHelpers.h>
@@ -302,6 +304,19 @@ checkDirectedOfferHolder(
     if (auto const ter = requireAuth(view, asset, account); !isTesSuccess(ter))
         return ter;
 
+    // An AMM's LPToken may only be acquired by an account authorized for
+    // both of the pool's assets, as OfferCreate and Payment require.
+    if (asset.holds<Issue>())
+    {
+        if (auto const ter = checkLPTokenAuthorization(view, account, asset.get<Issue>());
+            !isTesSuccess(ter))
+        {
+            JLOG(j.debug()) << "Account " << account
+                            << " is not authorized for the assets of the LPToken's AMM.";
+            return ter;
+        }
+    }
+
     return checkFrozen(view, account, asset);
 }
 
@@ -402,15 +417,15 @@ checkDirectedOfferRefund(
 TER
 checkDirectedOfferLockReserve(
     ApplyViewContext ctx,
-    SLE::ConstRef sleOwner,
+    AccountRootEntryW const& owner,
     STAmount const& amount,
     beast::Journal j)
 {
-    auto const balance = sleOwner->at(sfBalance).value().xrp();
+    auto const balance = owner->at(sfBalance).value().xrp();
 
     // Whoever pays for the new owner increment, the owner or a reserve
     // sponsor, must be able to cover it.
-    if (auto const ter = checkReserve(ctx, sleOwner, balance, {.ownerCountDelta = 1}, j);
+    if (auto const ter = owner.checkReserve(ctx, balance, {.ownerCountDelta = 1});
         !isTesSuccess(ter))
         return ter;
 
@@ -418,8 +433,8 @@ checkDirectedOfferLockReserve(
     // never covers.
     if (isXRP(amount))
     {
-        auto const reserve = accountReserve(
-            ctx.view, sleOwner, j, {.ownerCountDelta = getTxReserveSponsorID(ctx.tx) ? 0 : 1});
+        auto const reserve =
+            owner.reserve({.ownerCountDelta = getTxReserveSponsorID(ctx.tx) ? 0 : 1});
         if (balance - amount.xrp() < reserve)
         {
             JLOG(j.debug()) << "Locking the XRP would leave the account below its reserve.";
@@ -433,7 +448,7 @@ checkDirectedOfferLockReserve(
 TER
 lockDirectedOfferAmount(
     ApplyView& view,
-    SLE::Ref sleOwner,
+    AccountRootEntryW& owner,
     SLE::Ref entry,
     STAmount const& amount,
     AccountID const& destination,
@@ -441,7 +456,7 @@ lockDirectedOfferAmount(
 {
     if (isXRP(amount))
     {
-        sleOwner->at(sfBalance) -= amount;
+        owner->at(sfBalance) -= amount;
         return tesSUCCESS;
     }
 
@@ -451,7 +466,7 @@ lockDirectedOfferAmount(
     // As with token escrow, a locked IOU is linked from the issuer's directory
     // so the issuer can account for it. A locked MPT is tracked on the
     // issuance itself.
-    AccountID const owner = sleOwner->at(sfAccount);
+    AccountID const ownerID = owner->at(sfAccount);
     AccountID const issuer = amount.getIssuer();
     if (amount.holds<Issue>() && issuer != destination)
     {
@@ -463,7 +478,9 @@ lockDirectedOfferAmount(
     }
 
     return std::visit(
-        [&]<class T>(T const&) { return escrowLockApplyHelper<T>(view, issuer, owner, amount, j); },
+        [&]<class T>(T const&) {
+            return escrowLockApplyHelper<T>(view, issuer, ownerID, amount, j);
+        },
         amount.asset().value());
 }
 
@@ -552,7 +569,7 @@ closeDirectedOffer(
         }
     }
 
-    auto const sleOwner = ctx.view.peek(keylet::account(owner));
+    AccountRootEntryW sleOwner(owner, ctx.view, j);
     if (!sleOwner)
     {
         // LCOV_EXCL_START
@@ -574,7 +591,7 @@ closeDirectedOffer(
 
     // Release the reserve first: returning the remainder can re-create a
     // holding the owner deleted, and the offer must not count against it.
-    decreaseOwnerCountForObject(ctx.view, sleOwner, offer, 1, j);
+    decreaseOwnerCountForObject(sleOwner, offer, 1);
 
     if (amount > beast::kZero)
     {
@@ -582,12 +599,20 @@ closeDirectedOffer(
         // applied. A missing holding is re-created only for the owner's own
         // transaction; checkDirectedOfferRefund refused any other.
         if (auto const ter = unlockAmount(
-                ctx, kParityRate, sleOwner, preFeeBalance, amount, owner, owner, true, j);
+                ctx,
+                kParityRate,
+                sleOwner.mutableRawSle(),
+                preFeeBalance,
+                amount,
+                owner,
+                owner,
+                true,
+                j);
             !isTesSuccess(ter))
             return ter;
     }
 
-    ctx.view.update(sleOwner);
+    sleOwner.updateInView();
     ctx.view.erase(offer);
     return tesSUCCESS;
 }
@@ -620,7 +645,7 @@ closeDirectedOfferCounter(
         }
     }
 
-    auto const sleOwner = ctx.view.peek(keylet::account(owner));
+    AccountRootEntryW sleOwner(owner, ctx.view, j);
     if (!sleOwner)
     {
         // LCOV_EXCL_START
@@ -649,8 +674,8 @@ closeDirectedOfferCounter(
 
     // Release the reserve first: returning the payment can re-create a holding
     // the owner deleted, and the bid must not count against it.
-    decreaseOwnerCountForObject(ctx.view, sleOwner, counter, 1, j);
-    ctx.view.update(sleOwner);
+    decreaseOwnerCountForObject(sleOwner, counter, 1);
+    sleOwner.updateInView();
 
     auto const sleReceiver = ctx.view.peek(keylet::account(receiver));
     if (!sleReceiver)

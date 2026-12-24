@@ -33,7 +33,7 @@ public:
      * @brief Construct a DirectedOffer ledger entry wrapper from an existing SLE object.
      * @throws std::runtime_error if the ledger entry type doesn't match.
      */
-    explicit DirectedOffer(SLE::const_pointer sle)
+    explicit DirectedOffer(SLE::ConstPointer sle)
         : LedgerEntryBase(std::move(sle))
     {
         // Verify ledger entry type
@@ -50,7 +50,7 @@ public:
      * @return The field value.
      */
     [[nodiscard]]
-    SF_ACCOUNT::type::value_type
+    SF_ACCOUNT::Type::ValueType
     getAccount() const
     {
         return this->sle_->at(sfAccount);
@@ -61,7 +61,7 @@ public:
      * @return The field value.
      */
     [[nodiscard]]
-    SF_UINT32::type::value_type
+    SF_UINT32::Type::ValueType
     getSequence() const
     {
         return this->sle_->at(sfSequence);
@@ -72,7 +72,7 @@ public:
      * @return The field value.
      */
     [[nodiscard]]
-    SF_AMOUNT::type::value_type
+    SF_AMOUNT::Type::ValueType
     getAmount() const
     {
         return this->sle_->at(sfAmount);
@@ -83,7 +83,7 @@ public:
      * @return The field value.
      */
     [[nodiscard]]
-    SF_ISSUE::type::value_type
+    SF_ISSUE::Type::ValueType
     getPaymentAsset() const
     {
         return this->sle_->at(sfPaymentAsset);
@@ -131,7 +131,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_UINT256::type::value_type>
+    protocol_autogen::Optional<SF_UINT256::Type::ValueType>
     getDomainID() const
     {
         if (hasDomainID())
@@ -155,7 +155,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_UINT32::type::value_type>
+    protocol_autogen::Optional<SF_UINT32::Type::ValueType>
     getExpiration() const
     {
         if (hasExpiration())
@@ -179,7 +179,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_UINT32::type::value_type>
+    protocol_autogen::Optional<SF_UINT32::Type::ValueType>
     getTransferRate() const
     {
         if (hasTransferRate())
@@ -203,7 +203,7 @@ public:
      * @return The field value.
      */
     [[nodiscard]]
-    SF_UINT64::type::value_type
+    SF_UINT64::Type::ValueType
     getOwnerNode() const
     {
         return this->sle_->at(sfOwnerNode);
@@ -214,7 +214,7 @@ public:
      * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    protocol_autogen::Optional<SF_UINT64::type::value_type>
+    protocol_autogen::Optional<SF_UINT64::Type::ValueType>
     getIssuerNode() const
     {
         if (hasIssuerNode())
@@ -238,7 +238,7 @@ public:
      * @return The field value.
      */
     [[nodiscard]]
-    SF_UINT256::type::value_type
+    SF_UINT256::Type::ValueType
     getPreviousTxnID() const
     {
         return this->sle_->at(sfPreviousTxnID);
@@ -249,7 +249,7 @@ public:
      * @return The field value.
      */
     [[nodiscard]]
-    SF_UINT32::type::value_type
+    SF_UINT32::Type::ValueType
     getPreviousTxnLgrSeq() const
     {
         return this->sle_->at(sfPreviousTxnLgrSeq);
@@ -277,7 +277,7 @@ public:
      * @param previousTxnID The sfPreviousTxnID field value.
      * @param previousTxnLgrSeq The sfPreviousTxnLgrSeq field value.
      */
-    DirectedOfferBuilder(std::decay_t<typename SF_ACCOUNT::type::value_type> const& account,std::decay_t<typename SF_UINT32::type::value_type> const& sequence,std::decay_t<typename SF_AMOUNT::type::value_type> const& amount,std::decay_t<typename SF_ISSUE::type::value_type> const& paymentAsset,STArray const& priceTiers,std::decay_t<typename SF_UINT64::type::value_type> const& ownerNode,std::decay_t<typename SF_UINT256::type::value_type> const& previousTxnID,std::decay_t<typename SF_UINT32::type::value_type> const& previousTxnLgrSeq)
+    DirectedOfferBuilder(std::decay_t<typename SF_ACCOUNT::Type::ValueType> const& account,std::decay_t<typename SF_UINT32::Type::ValueType> const& sequence,std::decay_t<typename SF_AMOUNT::Type::ValueType> const& amount,std::decay_t<typename SF_ISSUE::Type::ValueType> const& paymentAsset,STArray const& priceTiers,std::decay_t<typename SF_UINT64::Type::ValueType> const& ownerNode,std::decay_t<typename SF_UINT256::Type::ValueType> const& previousTxnID,std::decay_t<typename SF_UINT32::Type::ValueType> const& previousTxnLgrSeq)
         : LedgerEntryBuilderBase<DirectedOfferBuilder>(ltDIRECTED_OFFER)
     {
         setAccount(account);
@@ -295,7 +295,7 @@ public:
      * @param sle The existing ledger entry to copy from.
      * @throws std::runtime_error if the ledger entry type doesn't match.
      */
-    DirectedOfferBuilder(SLE::const_pointer sle)
+    DirectedOfferBuilder(SLE::ConstPointer sle)
     {
         if (sle->at(sfLedgerEntryType) != ltDIRECTED_OFFER)
         {
@@ -313,7 +313,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setAccount(std::decay_t<typename SF_ACCOUNT::type::value_type> const& value)
+    setAccount(std::decay_t<typename SF_ACCOUNT::Type::ValueType> const& value)
     {
         object_[sfAccount] = value;
         return *this;
@@ -324,7 +324,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setSequence(std::decay_t<typename SF_UINT32::type::value_type> const& value)
+    setSequence(std::decay_t<typename SF_UINT32::Type::ValueType> const& value)
     {
         object_[sfSequence] = value;
         return *this;
@@ -335,7 +335,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setAmount(std::decay_t<typename SF_AMOUNT::type::value_type> const& value)
+    setAmount(std::decay_t<typename SF_AMOUNT::Type::ValueType> const& value)
     {
         object_[sfAmount] = value;
         return *this;
@@ -346,7 +346,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setPaymentAsset(std::decay_t<typename SF_ISSUE::type::value_type> const& value)
+    setPaymentAsset(std::decay_t<typename SF_ISSUE::Type::ValueType> const& value)
     {
         object_[sfPaymentAsset] = STIssue(sfPaymentAsset, value);
         return *this;
@@ -379,7 +379,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setDomainID(std::decay_t<typename SF_UINT256::type::value_type> const& value)
+    setDomainID(std::decay_t<typename SF_UINT256::Type::ValueType> const& value)
     {
         object_[sfDomainID] = value;
         return *this;
@@ -390,7 +390,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setExpiration(std::decay_t<typename SF_UINT32::type::value_type> const& value)
+    setExpiration(std::decay_t<typename SF_UINT32::Type::ValueType> const& value)
     {
         object_[sfExpiration] = value;
         return *this;
@@ -401,7 +401,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setTransferRate(std::decay_t<typename SF_UINT32::type::value_type> const& value)
+    setTransferRate(std::decay_t<typename SF_UINT32::Type::ValueType> const& value)
     {
         object_[sfTransferRate] = value;
         return *this;
@@ -412,7 +412,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setOwnerNode(std::decay_t<typename SF_UINT64::type::value_type> const& value)
+    setOwnerNode(std::decay_t<typename SF_UINT64::Type::ValueType> const& value)
     {
         object_[sfOwnerNode] = value;
         return *this;
@@ -423,7 +423,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setIssuerNode(std::decay_t<typename SF_UINT64::type::value_type> const& value)
+    setIssuerNode(std::decay_t<typename SF_UINT64::Type::ValueType> const& value)
     {
         object_[sfIssuerNode] = value;
         return *this;
@@ -434,7 +434,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setPreviousTxnID(std::decay_t<typename SF_UINT256::type::value_type> const& value)
+    setPreviousTxnID(std::decay_t<typename SF_UINT256::Type::ValueType> const& value)
     {
         object_[sfPreviousTxnID] = value;
         return *this;
@@ -445,7 +445,7 @@ public:
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferBuilder&
-    setPreviousTxnLgrSeq(std::decay_t<typename SF_UINT32::type::value_type> const& value)
+    setPreviousTxnLgrSeq(std::decay_t<typename SF_UINT32::Type::ValueType> const& value)
     {
         object_[sfPreviousTxnLgrSeq] = value;
         return *this;

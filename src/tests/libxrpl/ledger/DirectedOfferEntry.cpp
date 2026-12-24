@@ -1,12 +1,13 @@
 #include <xrpl/ledger/entries/DirectedOfferEntry.h>
 
+#include <tests/libxrpl/ledger/EntryTestHelpers.h>
+
 #include <xrpl/ledger/entries/DirectedOfferCounterEntry.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/SeqProxy.h>
 
 #include <gtest/gtest.h>
-#include <ledger/EntryTestHelpers.h>
 
 namespace xrpl::test {
 
@@ -34,8 +35,8 @@ TEST(DirectedOfferEntryTests, resolves_inserted_entry)
 
     DirectedOfferEntryW offer(e.alice.id(), seq, e.apply());
     EXPECT_FALSE(offer.exists());
-    offer.newSLE();
-    offer.insert();
+    offer.newSle();
+    offer.insertIntoView();
     ASSERT_TRUE(offer.exists());
     EXPECT_EQ(offer->getType(), ltDIRECTED_OFFER);
     EXPECT_EQ(offer->key(), expected.key);
@@ -66,7 +67,7 @@ TEST(DirectedOfferEntryTests, resolves_inserted_entry)
     EXPECT_FALSE(DirectedOfferCounterEntryR(expected.key, e.apply()).exists());
 
     // Erased through the entry's view, it is gone for every constructor.
-    offer.erase();
+    offer.eraseFromView();
     EXPECT_FALSE(offer.exists());
     EXPECT_FALSE(DirectedOfferEntryW(e.alice.id(), seq, e.apply()).exists());
     EXPECT_FALSE(DirectedOfferEntryW(expected.key, e.apply()).exists());
@@ -101,8 +102,8 @@ TEST(DirectedOfferCounterEntryTests, resolves_inserted_entry)
 
     DirectedOfferCounterEntryW counter(e.bob.id(), seq, e.apply());
     EXPECT_FALSE(counter.exists());
-    counter.newSLE();
-    counter.insert();
+    counter.newSle();
+    counter.insertIntoView();
     ASSERT_TRUE(counter.exists());
     EXPECT_EQ(counter->getType(), ltDIRECTED_OFFER_COUNTER);
     EXPECT_EQ(counter->key(), expected.key);
@@ -134,7 +135,7 @@ TEST(DirectedOfferCounterEntryTests, resolves_inserted_entry)
     EXPECT_FALSE(DirectedOfferEntryR(expected.key, e.apply()).exists());
 
     // Erased through the entry's view, it is gone for every constructor.
-    counter.erase();
+    counter.eraseFromView();
     EXPECT_FALSE(counter.exists());
     EXPECT_FALSE(DirectedOfferCounterEntryW(e.bob.id(), seq, e.apply()).exists());
     EXPECT_FALSE(DirectedOfferCounterEntryW(expected.key, e.apply()).exists());

@@ -11,6 +11,7 @@
 #include <xrpl/protocol/KeyType.h>
 #include <xrpl/protocol/PublicKey.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STInteger.h>  // IWYU pragma: keep
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/SecretKey.h>
 #include <xrpl/protocol/Serializer.h>
@@ -159,8 +160,8 @@ public:
     TrustedPublisherServer(
         boost::asio::io_context& ioc,
         std::vector<Validator> const& validators,
-        NetClock::time_point validUntil,
-        std::vector<std::pair<NetClock::time_point, NetClock::time_point>> const& futures,
+        NetClock::TimePoint validUntil,
+        std::vector<std::pair<NetClock::TimePoint, NetClock::TimePoint>> const& futures,
         bool useSSL = false,
         int version = 1,
         bool immediateStart = true,
@@ -703,8 +704,8 @@ inline std::shared_ptr<TrustedPublisherServer>
 makeTrustedPublisherServer(
     boost::asio::io_context& ioc,
     std::vector<TrustedPublisherServer::Validator> const& validators,
-    NetClock::time_point validUntil,
-    std::vector<std::pair<NetClock::time_point, NetClock::time_point>> const& futures,
+    NetClock::TimePoint validUntil,
+    std::vector<std::pair<NetClock::TimePoint, NetClock::TimePoint>> const& futures,
     bool useSSL = false,
     int version = 1,
     bool immediateStart = true,

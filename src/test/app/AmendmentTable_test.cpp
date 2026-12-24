@@ -1,11 +1,15 @@
 #include <test/jtx/Env.h>
+#include <test/jtx/TrustedPublisherServer.h>
 #include <test/jtx/envconfig.h>
 #include <test/unit_test/SuiteJournal.h>
 
+#include <xrpld/app/consensus/RCLValidations.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/core/Config.h>
 
+#include <xrpl/basics/Slice.h>
 #include <xrpl/basics/UnorderedContainers.h>
+#include <xrpl/basics/base64.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/basics/chrono.h>
 #include <xrpl/basics/contract.h>
@@ -13,6 +17,7 @@
 #include <xrpl/config/BasicConfig.h>
 #include <xrpl/config/Constants.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/json/json_writer.h>
 #include <xrpl/ledger/AmendmentTable.h>
 #include <xrpl/ledger/View.h>
 #include <xrpl/protocol/Feature.h>
@@ -21,15 +26,21 @@
 #include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STValidation.h>
+#include <xrpl/protocol/STVector256.h>
 #include <xrpl/protocol/SecretKey.h>
+#include <xrpl/protocol/Serializer.h>
 #include <xrpl/protocol/TxFlags.h>
+#include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/digest.h>
 #include <xrpl/protocol/jss.h>
+#include <xrpl/protocol/tokens.h>
+#include <xrpl/server/Manifest.h>
 
 #include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -41,6 +52,8 @@
 
 namespace xrpl {
 
+using std::chrono::weeks;
+
 class AmendmentTable_test final : public beast::unit_test::Suite
 {
 private:
@@ -50,7 +63,7 @@ private:
         Sha256Hasher h;
         using beast::hash_append;
         hash_append(h, in);
-        auto const d = static_cast<Sha256Hasher::result_type>(h);
+        auto const d = static_cast<Sha256Hasher::ResultType>(h);
         UInt256 result;
         std::memcpy(result.data(), d.data(), d.size());
         return result;
@@ -227,7 +240,7 @@ public:
     {
         testcase("Construction");
         test::jtx::Env env{*this, makeConfig()};
-        auto table = makeTable(env, Weeks(1));
+        auto table = makeTable(env, weeks{1});
 
         for (auto const& a : allSupported_)
             BEAST_EXPECT(table->isSupported(amendmentId(a)));
@@ -257,7 +270,7 @@ public:
         testcase("Name to ID mapping");
 
         test::jtx::Env env{*this, makeConfig()};
-        auto table = makeTable(env, Weeks(1));
+        auto table = makeTable(env, weeks{1});
 
         for (auto const& a : yes_)
             BEAST_EXPECT(table->find(a) == amendmentId(a));
@@ -306,7 +319,7 @@ public:
             try
             {
                 test::jtx::Env env{*this, makeConfig()};
-                if (makeTable(env, Weeks(2), yesVotes, test, emptySection_))
+                if (makeTable(env, weeks{2}, yesVotes, test, emptySection_))
                     fail("Accepted only amendment ID");
             }
             catch (std::exception const& e)
@@ -322,7 +335,7 @@ public:
             try
             {
                 test::jtx::Env env{*this, makeConfig()};
-                if (makeTable(env, Weeks(2), yesVotes, test, emptySection_))
+                if (makeTable(env, weeks{2}, yesVotes, test, emptySection_))
                     fail("Accepted extra arguments");
             }
             catch (std::exception const& e)
@@ -341,7 +354,7 @@ public:
             try
             {
                 test::jtx::Env env{*this, makeConfig()};
-                if (makeTable(env, Weeks(2), yesVotes, test, emptySection_))
+                if (makeTable(env, weeks{2}, yesVotes, test, emptySection_))
                     fail("Accepted short amendment ID");
             }
             catch (std::exception const& e)
@@ -360,7 +373,7 @@ public:
             try
             {
                 test::jtx::Env env{*this, makeConfig()};
-                if (makeTable(env, Weeks(2), yesVotes, test, emptySection_))
+                if (makeTable(env, weeks{2}, yesVotes, test, emptySection_))
                     fail("Accepted long amendment ID");
             }
             catch (std::exception const& e)
@@ -380,7 +393,7 @@ public:
             try
             {
                 test::jtx::Env env{*this, makeConfig()};
-                if (makeTable(env, Weeks(2), yesVotes, test, emptySection_))
+                if (makeTable(env, weeks{2}, yesVotes, test, emptySection_))
                     fail("Accepted non-hex amendment ID");
             }
             catch (std::exception const& e)
@@ -396,7 +409,7 @@ public:
         testcase("enable and veto");
 
         test::jtx::Env env{*this, makeConfig()};
-        std::unique_ptr<AmendmentTable> table = makeTable(env, Weeks(2));
+        std::unique_ptr<AmendmentTable> table = makeTable(env, weeks{2});
 
         // Note which entries are enabled (convert the amendment names to IDs)
         std::set<UInt256> allEnabled;
@@ -468,21 +481,21 @@ public:
     {
         std::vector<std::pair<PublicKey, SecretKey>> ret;
         ret.reserve(num);
-        HashSet<PublicKey> trustedValidators;
+        HashSet<NodeID> trustedValidators;
         trustedValidators.reserve(num);
         for (int i = 0; i < num; ++i)
         {
             auto const& back = ret.emplace_back(randomKeyPair(KeyType::Secp256k1));
-            trustedValidators.insert(back.first);
+            trustedValidators.insert(calcNodeID(back.first));
         }
         table->trustChanged(trustedValidators);
         return ret;
     }
 
-    static NetClock::time_point
+    static NetClock::TimePoint
     hourTime(std::chrono::hours h)
     {
-        return NetClock::time_point{h};
+        return NetClock::TimePoint{h};
     }
 
     // Execute a pretend consensus round for a flag ledger
@@ -498,7 +511,6 @@ public:
         MajorityAmendmentsT& majority)
     {
         // Do a round at the specified time
-        // Returns the amendments we voted for
 
         // Parameters:
         // table:      Our table of known and vetoed amendments
@@ -530,7 +542,7 @@ public:
             }
 
             auto const v = std::make_shared<STValidation>(
-                xrpl::NetClock::time_point{}, pub, sec, calcNodeID(pub), [&field](STValidation& v) {
+                xrpl::NetClock::TimePoint{}, pub, sec, calcNodeID(pub), [&field](STValidation& v) {
                     if (!field.empty())
                         v.setFieldV256(sfAmendments, STVector256(sfAmendments, field));
                     v.setFieldU32(sfLedgerSequence, 6180339);
@@ -585,7 +597,7 @@ public:
         auto const testAmendment = amendmentId("TestAmendment");
 
         test::jtx::Env env{*this, feat};
-        auto table = makeTable(env, Weeks(2), emptyYes_, emptySection_, emptySection_);
+        auto table = makeTable(env, weeks{2}, emptyYes_, emptySection_, emptySection_);
 
         auto const validators = makeValidators(10, table);
 
@@ -597,7 +609,7 @@ public:
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{1},
+            weeks{1},
             validators,
             votes,
             ourVotes,
@@ -628,7 +640,7 @@ public:
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{2},
+            weeks{2},
             validators,
             votes,
             ourVotes,
@@ -637,14 +649,14 @@ public:
         BEAST_EXPECT(ourVotes.empty());
         BEAST_EXPECT(enabled.empty());
 
-        majority[testAmendment] = hourTime(Weeks{1});
+        majority[testAmendment] = hourTime(weeks{1});
 
         // Note that the simulation code assumes others behave as we do,
         // so the amendment won't get enabled
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{5},
+            weeks{5},
             validators,
             votes,
             ourVotes,
@@ -663,7 +675,7 @@ public:
         auto const testAmendment = amendmentId("vetoedAmendment");
 
         test::jtx::Env env{*this, feat};
-        auto table = makeTable(env, Weeks(2), emptyYes_, emptySection_, makeSection(testAmendment));
+        auto table = makeTable(env, weeks{2}, emptyYes_, emptySection_, makeSection(testAmendment));
 
         auto const validators = makeValidators(10, table);
 
@@ -675,7 +687,7 @@ public:
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{1},
+            weeks{1},
             validators,
             votes,
             ourVotes,
@@ -690,7 +702,7 @@ public:
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{2},
+            weeks{2},
             validators,
             votes,
             ourVotes,
@@ -699,12 +711,12 @@ public:
         BEAST_EXPECT(ourVotes.empty());
         BEAST_EXPECT(enabled.empty());
 
-        majority[testAmendment] = hourTime(Weeks{1});
+        majority[testAmendment] = hourTime(weeks{1});
 
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{5},
+            weeks{5},
             validators,
             votes,
             ourVotes,
@@ -721,7 +733,7 @@ public:
         testcase("voteEnable");
 
         test::jtx::Env env{*this, feat};
-        auto table = makeTable(env, Weeks(2), makeDefaultYes(yes_), emptySection_, emptySection_);
+        auto table = makeTable(env, weeks{2}, makeDefaultYes(yes_), emptySection_, emptySection_);
 
         auto const validators = makeValidators(10, table);
 
@@ -734,7 +746,7 @@ public:
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{1},
+            weeks{1},
             validators,
             votes,
             ourVotes,
@@ -753,7 +765,7 @@ public:
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{2},
+            weeks{2},
             validators,
             votes,
             ourVotes,
@@ -763,13 +775,13 @@ public:
         BEAST_EXPECT(enabled.empty());
 
         for (auto const& i : yes_)
-            BEAST_EXPECT(majority[amendmentId(i)] == hourTime(Weeks{2}));
+            BEAST_EXPECT(majority[amendmentId(i)] == hourTime(weeks{2}));
 
         // Week 5: We should enable the amendment
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{5},
+            weeks{5},
             validators,
             votes,
             ourVotes,
@@ -781,7 +793,7 @@ public:
         doRound(
             env.current()->rules(),
             *table,
-            Weeks{6},
+            weeks{6},
             validators,
             votes,
             ourVotes,
@@ -802,7 +814,7 @@ public:
         auto const testAmendment = amendmentId("detectMajority");
         test::jtx::Env env{*this, feat};
         auto table =
-            makeTable(env, Weeks(2), makeDefaultYes(testAmendment), emptySection_, emptySection_);
+            makeTable(env, weeks{2}, makeDefaultYes(testAmendment), emptySection_, emptySection_);
 
         auto const validators = makeValidators(16, table);
 
@@ -820,7 +832,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{i},
+                weeks{i},
                 validators,
                 votes,
                 ourVotes,
@@ -868,7 +880,7 @@ public:
 
         test::jtx::Env env{*this, feat};
         auto table =
-            makeTable(env, Weeks(8), makeDefaultYes(testAmendment), emptySection_, emptySection_);
+            makeTable(env, weeks{8}, makeDefaultYes(testAmendment), emptySection_, emptySection_);
 
         auto const validators = makeValidators(16, table);
 
@@ -885,7 +897,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{1},
+                weeks{1},
                 validators,
                 votes,
                 ourVotes,
@@ -907,7 +919,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{i + 1},
+                weeks{i + 1},
                 validators,
                 votes,
                 ourVotes,
@@ -940,7 +952,7 @@ public:
         auto const testAmendment = amendmentId("changedUNL");
         test::jtx::Env env{*this, feat};
         auto table =
-            makeTable(env, Weeks(8), makeDefaultYes(testAmendment), emptySection_, emptySection_);
+            makeTable(env, weeks{8}, makeDefaultYes(testAmendment), emptySection_, emptySection_);
 
         std::vector<std::pair<PublicKey, SecretKey>> validators = makeValidators(10, table);
 
@@ -957,7 +969,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{1},
+                weeks{1},
                 validators,
                 votes,
                 ourVotes,
@@ -977,10 +989,10 @@ public:
             [](std::vector<std::pair<PublicKey, SecretKey>> const& validators,
                std::unique_ptr<AmendmentTable> const& table) {
                 // We need a HashSet to pass to trustChanged.
-                HashSet<PublicKey> trustedValidators;
+                HashSet<NodeID> trustedValidators;
                 trustedValidators.reserve(validators.size());
                 std::ranges::for_each(validators, [&trustedValidators](auto const& val) {
-                    trustedValidators.insert(val.first);
+                    trustedValidators.insert(calcNodeID(val.first));
                 });
 
                 // Tell the AmendmentTable that the UNL changed.
@@ -1000,7 +1012,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{2},
+                weeks{2},
                 validators,
                 votes,
                 ourVotes,
@@ -1024,7 +1036,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{3},
+                weeks{3},
                 validators,
                 votes,
                 ourVotes,
@@ -1043,7 +1055,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{4},
+                weeks{4},
                 validators,
                 votes,
                 ourVotes,
@@ -1065,7 +1077,7 @@ public:
             doRound(
                 env.current()->rules(),
                 *table,
-                Weeks{5},
+                weeks{5},
                 validators,
                 votes,
                 ourVotes,
@@ -1086,7 +1098,7 @@ public:
         testcase("validatorFlapping");
 
         // We run a test where a validator flaps on and off every 23 hours
-        // and another one one where it flaps on and off every 25 hours.
+        // and another one where it flaps on and off every 25 hours.
         //
         // Since the local validator vote record expires after 24 hours,
         // with 23 hour flapping the amendment will go live.  But with 25
@@ -1096,7 +1108,7 @@ public:
             test::jtx::Env env{*this, feat};
             auto const testAmendment = amendmentId("validatorFlapping");
             auto table = makeTable(
-                env, Weeks(1), makeDefaultYes(testAmendment), emptySection_, emptySection_);
+                env, weeks{1}, makeDefaultYes(testAmendment), emptySection_, emptySection_);
 
             // Make two lists of validators, one with a missing validator, to
             // make it easy to simulate validator flapping.
@@ -1161,13 +1173,132 @@ public:
         }
     }
 
+    // A trusted validator that rotates its signing key keeps its amendment
+    // vote without a restart or a change to the trusted set.
+    void
+    testSigningKeyRotation(FeatureBitset const& feat)
+    {
+        testcase("signingKeyRotation");
+
+        using namespace std::chrono_literals;
+        constexpr auto kVoteLifetime = 24h;
+        constexpr auto kFirstVote = 1h;
+        constexpr auto kAfterRotation = kFirstVote + 1h;
+        constexpr auto kAfterExpiry = kFirstVote + kVoteLifetime + 1h;
+        constexpr auto kAfterRace = kAfterExpiry + 1h;
+        constexpr std::uint32_t kLedgerSeq = 6180339;
+
+        auto const amendment = fixCleanup3_5_0;
+        auto const masterKeys = randomKeyPair(KeyType::Ed25519);
+        auto cfg = test::jtx::envconfig();
+        cfg->section(Sections::kValidators)
+            .append(toBase58(TokenType::NodePublic, masterKeys.first));
+        test::jtx::Env env{*this, std::move(cfg), feat - amendment};
+        auto& table = env.app().getAmendmentTable();
+
+        auto const rotate = [&](std::pair<PublicKey, SecretKey> const& signingKeys, int seq) {
+            auto manifest = deserializeManifest(base64Decode(
+                test::TrustedPublisherServer::makeManifestString(
+                    masterKeys.first,
+                    masterKeys.second,
+                    signingKeys.first,
+                    signingKeys.second,
+                    seq)));
+            if (!BEAST_EXPECT(manifest))
+                return;
+            BEAST_EXPECT(
+                env.app().getValidatorManifests().applyManifest(
+                    std::move(*manifest), ManifestRateLimitCapPolicy::Uncapped) ==
+                ManifestDisposition::Accepted);
+            env.close();
+        };
+
+        // Tally the given validations at the given hour and report the amendment's votes
+        auto const tally = [&](std::chrono::hours hour,
+                               std::vector<std::shared_ptr<STValidation>> const& validations) {
+            table.doVoting(env.current()->rules(), hourTime(hour), {}, {}, validations);
+            return table.getJson(amendment, true)[to_string(amendment)];
+        };
+
+        // A validation signed by signingKeys, carrying the master key's NodeID
+        auto const validation = [&](std::pair<PublicKey, SecretKey> const& signingKeys, bool yes) {
+            return std::make_shared<STValidation>(
+                NetClock::TimePoint{},
+                signingKeys.first,
+                signingKeys.second,
+                calcNodeID(masterKeys.first),
+                [&amendment, yes](STValidation& stValidation) {
+                    if (yes)
+                    {
+                        stValidation.setFieldV256(
+                            sfAmendments,
+                            STVector256(sfAmendments, std::vector<UInt256>{amendment}));
+                    }
+                    stValidation.setFieldU32(sfLedgerSequence, kLedgerSeq);
+                });
+        };
+
+        auto const signingKeys1 = randomKeyPair(KeyType::Secp256k1);
+        rotate(signingKeys1, 1);
+        auto json = tally(kFirstVote, {validation(signingKeys1, true)});
+        BEAST_EXPECT(json[jss::validations].asInt() == 1);
+        BEAST_EXPECT(json[jss::count].asInt() == 1);
+
+        // The recorded vote carries across a rotation
+        auto const signingKeys2 = randomKeyPair(KeyType::Secp256k1);
+        rotate(signingKeys2, 2);
+        json = tally(kAfterRotation, {});
+        BEAST_EXPECT(json[jss::validations].asInt() == 1);
+        BEAST_EXPECT(json[jss::count].asInt() == 1);
+
+        // The new key's vote is recorded after the old vote would have expired
+        json = tally(kAfterExpiry, {validation(signingKeys2, false)});
+        BEAST_EXPECT(json[jss::validations].asInt() == 1);
+        BEAST_EXPECT(json[jss::count].asInt() == 0);
+
+        // A validation received before its manifest is applied and handled after it
+        // carries the master key's NodeID and counts
+        auto const signingKeys3 = randomKeyPair(KeyType::Secp256k1);
+        auto const closed = env.closed();
+        auto const blob =
+            std::make_shared<STValidation>(
+                env.app().getTimeKeeper().closeTime(),
+                signingKeys3.first,
+                signingKeys3.second,
+                calcNodeID(masterKeys.first),
+                [&amendment, &closed](STValidation& stValidation) {
+                    stValidation.setFieldV256(
+                        sfAmendments, STVector256(sfAmendments, std::vector<UInt256>{amendment}));
+                    stValidation.setFieldH256(sfLedgerHash, closed->header().hash);
+                    stValidation.setFieldU32(sfLedgerSequence, closed->seq());
+                })
+                ->getSerialized();
+        SerialIter sit(makeSlice(blob));
+        auto const received = std::make_shared<STValidation>(
+            sit,
+            [](PublicKey const& pk) { return calcNodeID(pk); },
+            STValidation::DeserializeOptions{
+                .checkSignature = true,
+            });
+        // Without the updated manifest, deserialization uses signingKeys3's NodeID
+        BEAST_EXPECT(received->getNodeID() == calcNodeID(signingKeys3.first));
+        rotate(signingKeys3, 3);
+        handleNewValidation(env.app(), received, "test", env.journal, BypassAccept::Yes);
+        BEAST_EXPECT(received->isTrusted());
+        // With the manifest from rotate, handleNewValidation updated it to masterKeys's NodeID
+        BEAST_EXPECT(received->getNodeID() == calcNodeID(masterKeys.first));
+        json = tally(kAfterRace, {received});
+        BEAST_EXPECT(json[jss::validations].asInt() == 1);
+        BEAST_EXPECT(json[jss::count].asInt() == 1);
+    }
+
     void
     testHasUnsupported()
     {
         testcase("hasUnsupportedEnabled");
 
         using namespace std::chrono_literals;
-        constexpr Weeks kW(1);
+        constexpr weeks kW{1};
         test::jtx::Env env{*this, makeConfig()};
         auto table = makeTable(env, kW);
         BEAST_EXPECT(!table->hasUnsupportedEnabled());
@@ -1183,16 +1314,16 @@ public:
         BEAST_EXPECT(table->hasUnsupportedEnabled());
         BEAST_EXPECT(!table->firstUnsupportedExpected());
 
-        NetClock::duration t{1000s};
+        NetClock::Duration t{1000s};
         std::ranges::for_each(unsupportedMajority_, [&majority, &t](auto const& s) {
-            majority[amendmentId(s)] = NetClock::time_point{--t};
+            majority[amendmentId(s)] = NetClock::TimePoint{--t};
         });
 
         table->doValidatedLedger(1, enabled, majority);
         BEAST_EXPECT(table->hasUnsupportedEnabled());
         BEAST_EXPECT(
             table->firstUnsupportedExpected() &&
-            *table->firstUnsupportedExpected() == NetClock::time_point{t} + kW);
+            *table->firstUnsupportedExpected() == NetClock::TimePoint{t} + kW);
 
         // Make sure the table knows when it needs an update.
         BEAST_EXPECT(!table->needValidatedLedger(256));
@@ -1209,6 +1340,7 @@ public:
         testLostMajority(feat);
         testChangedUNL(feat);
         testValidatorFlapping(feat);
+        testSigningKeyRotation(feat);
     }
 
     void

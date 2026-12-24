@@ -7,6 +7,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/DirectedOfferCounterEntry.h>
 #include <xrpl/ledger/entries/DirectedOfferEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
@@ -67,9 +68,12 @@ buyerCost(
 }
 
 // A purchase debits the buyer in one IOU and credits it in another. When the
-// two share a currency code, the freeze invariant reads them as one currency
-// passing through the buyer, and applies the freeze flags the buyer itself
-// set. Refuse that purchase here, with a result the buyer can act on.
+// two share a currency code, the freeze invariant can read them as one
+// currency passing through the buyer, and then applies the freeze flags the
+// buyer itself set. Refuse that purchase here, with a result the buyer can
+// act on. This is deliberately conservative: the invariant only fails when the
+// buyer has an issuer's side of one of the lines, and this refuses every
+// buyer that has frozen its own side.
 [[nodiscard]] TER
 checkBuyerOwnFreeze(
     ReadView const& view,
@@ -370,6 +374,20 @@ DirectedOfferAccept::preclaim(PreclaimContext const& ctx)
         if (auto const ter = checkFrozen(ctx.view, buyer, paymentAsset); !isTesSuccess(ter))
             return ter;
 
+        // An AMM's LPToken may only be spent by an account still authorized
+        // for both of the pool's assets.
+        if (paymentAsset.holds<Issue>())
+        {
+            if (auto const ter =
+                    checkLPTokenAuthorization(ctx.view, buyer, paymentAsset.get<Issue>());
+                !isTesSuccess(ter))
+            {
+                JLOG(ctx.j.debug()) << "Buyer is not authorized for the assets of the "
+                                       "LPToken's AMM.";
+                return ter;
+            }
+        }
+
         if (buyer != paymentAsset.getIssuer())
         {
             STAmount const funds = accountHolds(
@@ -438,7 +456,7 @@ DirectedOfferAccept::doApply()
     // An XRP payment must leave the buyer above its reserve.
     if (isXRP(*price))
     {
-        auto const sleBuyer = view().read(keylet::account(accountID_));
+        AccountRootEntryR const sleBuyer(accountID_, view(), j_);
         if (!sleBuyer)
         {
             // LCOV_EXCL_START
@@ -446,8 +464,7 @@ DirectedOfferAccept::doApply()
             return tefINTERNAL;
             // LCOV_EXCL_STOP
         }
-        if (sleBuyer->at(sfBalance).value().xrp() - price->xrp() <
-            accountReserve(view(), sleBuyer, j_, {}))
+        if (sleBuyer->at(sfBalance).value().xrp() - price->xrp() < sleBuyer.reserve())
         {
             JLOG(j_.debug()) << "Paying " << price->getFullText()
                              << " would leave the buyer below its reserve.";

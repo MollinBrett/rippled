@@ -3,9 +3,11 @@
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Zero.h>
+#include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/core/ServiceRegistry.h>
+#include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/View.h>
-#include <xrpl/ledger/helpers/AccountRootHelpers.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/NFTokenHelpers.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/Asset.h>
@@ -49,11 +51,10 @@ NFTokenAcceptOffer::preflight(PreflightContext const& ctx)
         if (*bf <= beast::kZero)
             return temMALFORMED;
 
-        if (ctx.rules.enabled(fixCleanup3_4_0))
+        if (ctx.rules.enabled(fixCleanup3_4_0) && badAsset() == bf->asset())
         {
             // We don't allow a non-native currency to use the currency code XRP.
-            if (badAsset() == bf->asset())
-                return temBAD_CURRENCY;
+            return temBAD_CURRENCY;
         }
     }
 
@@ -63,8 +64,7 @@ NFTokenAcceptOffer::preflight(PreflightContext const& ctx)
 TER
 NFTokenAcceptOffer::preclaim(PreclaimContext const& ctx)
 {
-    auto const checkOffer =
-        [&ctx](std::optional<UInt256> id) -> std::pair<SLE::const_pointer, TER> {
+    auto const checkOffer = [&ctx](std::optional<UInt256> id) -> std::pair<SLE::ConstPointer, TER> {
         if (id)
         {
             if (id->isZero())
@@ -75,14 +75,13 @@ NFTokenAcceptOffer::preclaim(PreclaimContext const& ctx)
             if (!offerSLE)
                 return {nullptr, tecOBJECT_NOT_FOUND};
 
-            if (hasExpired(ctx.view, (*offerSLE)[~sfExpiration]))
+            // Before fixCleanup3_1_3 amendment, expired offers caused tecEXPIRED in preclaim,
+            // leaving them on ledger forever. After the amendment, we allow expired offers to
+            // reach doApply() where they get deleted and tecEXPIRED is returned.
+            if (hasExpired(ctx.view, (*offerSLE)[~sfExpiration]) &&
+                !ctx.view.rules().enabled(fixCleanup3_1_3))
             {
-                // Before fixCleanup3_1_3 amendment, expired offers caused tecEXPIRED in preclaim,
-                // leaving them on ledger forever. After the amendment, we allow expired offers to
-                // reach doApply() where they get deleted and tecEXPIRED is returned.
-                if (!ctx.view.rules().enabled(fixCleanup3_1_3))
-                    return {nullptr, tecEXPIRED};
-                // Amendment enabled: return the expired offer to be handled in doApply.
+                return {nullptr, tecEXPIRED};
             }
 
             if ((*offerSLE)[sfAmount].negative())
@@ -376,9 +375,15 @@ NFTokenAcceptOffer::transferNFToken(
         !isTesSuccess(ret))
         return ret;
 
-    auto const sleBuyer = view().read(keylet::account(buyer));
+    AccountRootEntryR const sleBuyer(buyer, view(), j_);
     if (!sleBuyer)
-        return tecINTERNAL;  // LCOV_EXCL_LINE
+    {
+        // LCOV_EXCL_START
+        UNREACHABLE(
+            "xrpl::NFTokenAcceptOffer::transferNFToken : buyer account root does not exist");
+        return tecINTERNAL;
+        // LCOV_EXCL_STOP
+    }
 
     std::uint32_t const buyerOwnerCountBefore = sleBuyer->getFieldU32(sfOwnerCount);
 
@@ -395,11 +400,8 @@ NFTokenAcceptOffer::transferNFToken(
     auto const buyerBalance = sleBuyer->getFieldAmount(sfBalance);
 
     auto const buyerOwnerCountAfter = sleBuyer->getFieldU32(sfOwnerCount);
-    if (buyerOwnerCountAfter > buyerOwnerCountBefore)
-    {
-        if (buyerBalance < accountReserve(view(), sleBuyer, j_))
-            return tecINSUFFICIENT_RESERVE;
-    }
+    if (buyerOwnerCountAfter > buyerOwnerCountBefore && buyerBalance < sleBuyer.reserve())
+        return tecINSUFFICIENT_RESERVE;
 
     return insertRet;
 }
@@ -443,7 +445,7 @@ TER
 NFTokenAcceptOffer::doApply()
 {
     auto const loadToken = [this](std::optional<UInt256> const& id) {
-        SLE::pointer sle;
+        SLE::Pointer sle;
         if (id)
             sle = view().peek(keylet::nftokenOffer(*id));
         return sle;
@@ -462,7 +464,7 @@ NFTokenAcceptOffer::doApply()
             if (offer && hasExpired(view(), (*offer)[~sfExpiration]))
             {
                 JLOG(j_.trace()) << "Offer is expired, deleting: " << offer->key();
-                if (!nft::deleteTokenOffer(view(), offer))
+                if (!nft::deleteTokenOffer(view(), offer, {.eraseMode = EraseMode::Persistent}))
                 {
                     // LCOV_EXCL_START
                     JLOG(j_.fatal())

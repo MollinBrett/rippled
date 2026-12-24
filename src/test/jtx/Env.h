@@ -7,13 +7,11 @@
 #include <test/jtx/amount.h>
 #include <test/jtx/envconfig.h>
 #include <test/jtx/require.h>
-#include <test/jtx/vault.h>
 #include <test/unit_test/SuiteJournal.h>
 
 #include <xrpld/app/ledger/OpenLedger.h>
 #include <xrpld/app/main/Application.h>
 #include <xrpld/core/Config.h>
-#include <xrpld/rpc/detail/Pathfinder.h>
 
 #include <xrpl/basics/Log.h>
 #include <xrpl/basics/base_uint.h>
@@ -41,7 +39,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -219,38 +216,27 @@ public:
      * @param config The desired Config - ownership will be taken by moving
      * the pointer. See envconfig and related functions for common config
      * tweaks.
-     * @param args with_only_features() to explicitly enable or
-     * supported_features_except() to enable all and disable specific features.
+     * @param features The features to enable.
+     * @param logs Optional logs to use.
+     * @param thresh The log severity threshold.
      */
     // VFALCO Could wrap the suite::log in a Journal here
     Env(beast::unit_test::Suite& suite,
         std::unique_ptr<Config> config,
         FeatureBitset features,
         std::unique_ptr<Logs> logs = nullptr,
-        beast::Severity thresh = beast::Severity::Error)
-        : test(suite)
-        , bundle_(suite, std::move(config), std::move(logs), thresh)
-        , journal{bundle_.app->getJournal("Env")}
-    {
-        memoize(Account::kMaster);
-        Pathfinder::initPathTable();
-        foreachFeature(features, [&appFeats = app().config().features](UInt256 const& f) {
-            appFeats.insert(f);
-        });
-    }
+        beast::Severity thresh = beast::Severity::Error);
 
     /**
      * @brief Create Env with default config and specified
      * features.
      *
      * This constructor will create an Env with the standard Env configuration
-     * (from envconfig()) and features explicitly specified. Use
-     * with_only_features(...) or supported_features_except(...) to create a
-     * collection of features appropriate for passing here.
+     * (from envconfig()) and features explicitly specified.
      *
      * @param suite the current unit_test::suite
-     * @param args collection of features
-     *
+     * @param features The features to enable.
+     * @param logs Optional logs to use.
      */
     Env(beast::unit_test::Suite& suite,
         FeatureBitset features,
@@ -321,7 +307,7 @@ public:
      * @note This is manually advanced when ledgers
      *       close or by callers.
      */
-    NetClock::time_point
+    NetClock::TimePoint
     // NOLINTNEXTLINE(readability-make-member-function-const)
     now()
     {
@@ -412,7 +398,7 @@ public:
      */
     bool
     close(
-        NetClock::time_point closeTime,
+        NetClock::TimePoint closeTime,
         std::optional<std::chrono::milliseconds> consensusDelay = std::nullopt);
 
     /**
@@ -480,7 +466,7 @@ public:
     {
         XRPL_ASSERT(
             app().getNumberOfThreads() == 1,
-            "syncClose() is only useful on an application with a single thread");
+            "xrpl::test::jtx::Env::syncClose : only useful on an application with a single thread");
         auto const result = close();
         return result && drainServerIo(timeout);
     }
@@ -515,7 +501,7 @@ public:
     {
         XRPL_ASSERT(
             app().getNumberOfThreads() == 1,
-            "disconnectClient() is only useful on an application with a single "
+            "xrpl::test::jtx::Env::disconnectClient : only useful on an application with a single "
             "thread");
 
         bundle_.client->disconnect();
@@ -704,7 +690,7 @@ public:
      * @return empty if the account does not exist.
      * @note "le" stands for "ledger entry".
      */
-    [[nodiscard]] SLE::const_pointer
+    [[nodiscard]] SLE::ConstPointer
     le(Account const& account) const;
 
     /**
@@ -712,7 +698,7 @@ public:
      * @return empty if the ledger entry does not exist
      * @note "le" stands for "ledger entry".
      */
-    [[nodiscard]] SLE::const_pointer
+    [[nodiscard]] SLE::ConstPointer
     le(Keylet const& k) const;
 
     /**
@@ -900,13 +886,7 @@ private:
      * @return true if the barrier ran within timeout, false otherwise
      */
     [[nodiscard]] bool
-    drainServerIo(std::chrono::steady_clock::duration timeout)
-    {
-        auto const barrier = std::make_shared<std::promise<void>>();
-        auto const future = barrier->get_future();
-        boost::asio::post(app().getIOContext(), [barrier] { barrier->set_value(); });
-        return future.wait_for(timeout) == std::future_status::ready;
-    }
+    drainServerIo(std::chrono::steady_clock::duration timeout);
 
     void
     fund(bool setDefaultRipple, STAmount const& amount, Account const& account);
@@ -1049,7 +1029,6 @@ protected:
         (fN(*this, jt), ...);
     }
 
-    // Map of account IDs to Account
     std::unordered_map<AccountID, Account> map_;
 };
 

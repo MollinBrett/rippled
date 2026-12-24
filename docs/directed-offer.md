@@ -104,6 +104,9 @@ Fields: `Amount`, `PaymentAsset`, `PriceTiers`, `Counterparties` or `DomainID`, 
   price too large to represent is refused); exactly one of `Counterparties` and `DomainID`; the list has 1–8
   unique accounts, none of them the seller (`temMALFORMED`) or the zero account
   (`temINVALID_ACCOUNT_ID`); `DomainID` non-zero; `Expiration` non-zero (`temBAD_EXPIRATION`).
+  That every element of `PriceTiers` is a `PriceTier` and of `Counterparties` a
+  `CounterpartyEntry` is checked before this, by the engine's own preflight
+  (`isArrayElementOkay`, `temMALFORMED`), because each array field declares its element.
 - preclaim: the seller-side checks of `EscrowCreate` for the sold asset (issuer allows locking
   with `lsfAllowTrustLineLocking` or `lsfMPTCanEscrow`, the seller is authorized, nothing frozen
   or locked, enough spendable balance); the seller is not the issuer of the sold asset. Whether
@@ -298,7 +301,17 @@ Other rules:
 - **Same-currency IOUs.** When the sold and payment assets are IOUs with one currency code
   from two issuers, a buyer that has set its own global freeze, or frozen its own side of the
   sold asset's line, is refused with `tecFROZEN`. The freeze invariant would otherwise fail
-  the transaction.
+  the transaction when the buyer has an issuer's side of one of the lines (it issues the
+  payment asset, for example). The rule is deliberately broader than the invariant needs: it
+  refuses every such buyer, which is simpler to state and never lets a purchase reach the
+  invariant.
+- **AMM LPTokens.** An LPToken can be the payment asset. As `OfferCreate` and `Payment`
+  require, the seller must be authorized for both of the AMM's pool assets to receive it, at
+  create and at each accept, and the buyer must be to spend it (`tecNO_AUTH`; `tecNO_LINE`
+  when a pool asset's issuer requires authorization and the account has no line for it;
+  `tecNO_ISSUER` if a pool asset's issuer is gone). An LPToken cannot be locked, so it cannot
+  be the sold asset or a bid's payment (`tecNO_PERMISSION`): an AMM account never allows
+  trust-line locking.
 - **Domain offers** do not require the seller to be a member of the domain. The domain says
   who may buy.
 - **Account deletion.** Both entry types block `AccountDelete` for every account whose

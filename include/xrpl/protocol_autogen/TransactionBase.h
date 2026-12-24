@@ -3,6 +3,7 @@
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAccount.h>
 #include <xrpl/protocol/STArray.h>
+#include <xrpl/protocol/STExchange.h>
 #include <xrpl/protocol/STObject.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TxFormats.h>
@@ -440,7 +441,7 @@ public:
      *
      * Provides direct access to the wrapped transaction object for cases
      * where the type-safe accessors are insufficient.
-     * @return A constant reference to the underlying STTx object
+     * @return A shared pointer to the underlying STTx object
      */
     [[nodiscard]]
     std::shared_ptr<STTx const>

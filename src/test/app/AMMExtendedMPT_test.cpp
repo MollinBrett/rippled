@@ -31,7 +31,7 @@
 #include <xrpl/ledger/OpenView.h>
 #include <xrpl/ledger/PaymentSandbox.h>
 #include <xrpl/ledger/Sandbox.h>
-#include <xrpl/ledger/helpers/OfferHelpers.h>
+#include <xrpl/ledger/entries/OfferEntry.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
@@ -1206,10 +1206,6 @@ private:
 
         AMM const ammAlice(env, alice_, btc(1'000), XRP(1'050));
 
-        // Authorize AMM.
-        // BTC.authorize({.account = ammAlice.ammAccount()});
-        // env.close();
-
         // Now bob creates his offer again, which crosses with alice's AMM.
         env(offer(bob_, XRP(50), btc(50)));
         env.close();
@@ -1673,7 +1669,6 @@ private:
         // Computing the incoming xrp to the XRP/BTC offer will require two
         // recursive calls to the ETH/XRP offer. The second call will return
         // tecPATH_DRY, but the entire path should not be marked as dry.
-        // This is the second error case to test (when flowV1 is used).
         env(offer(bob_, eth(50'000), XRP(50)));
         AMM const ammBob(env, bob_, ammxrpPool, btc(150'000));
 
@@ -1923,7 +1918,7 @@ private:
             env(pay(gw_, carol_, gbp(1'000'000)));
             env.close();
 
-            // This is multiplath, which generates limited # of offers
+            // This is multipath, which generates limited # of offers
             AMM const ammBobBtcEth(env, bob_, btc(50'000'000), eth(50'000'000));
             env(offer(bob_, btc(60'000'000), gbp(50'000'000)));
             env(offer(carol_, btc(1'000'000'000), gbp(1'000'000)));
@@ -1982,9 +1977,9 @@ private:
                 Sandbox sb(&view, TapNone);
                 for (auto const& o : flowResult.removableOffers)
                 {
-                    if (auto const ok = sb.peek(keylet::offer(o)))
+                    if (OfferEntryW ok(o, sb, flowJournal); ok)
                     {
-                        offerDelete(sb, ok, flowJournal);
+                        BEAST_EXPECT(isTesSuccess(ok.removeFromLedger()));
                     }
                 }
                 sb.apply(view);
@@ -2469,10 +2464,6 @@ private:
             // 1,400e12 - 56.3368e12*1.25 = 1400e12 - 70.4210e12 =
             // 1329.5789e12GBP
             env.require(Balance(alice_, gbp(1'329'578'947'368'420)));
-            /**
-             * / 25% on 56.3368e12ETH is paid in tr fee 56.3368e12*1.25
-             * = 70.4210e12ETH
-             */
             // 56.3368e12GBP is swapped in for 53.3322e12ETH
             BEAST_EXPECT(amm.expectBalances(
                 gbp(1'056'336'842'105'264), eth(946'667'729'591'836), amm.tokens()));

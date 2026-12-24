@@ -1,5 +1,7 @@
 #include <xrpl/ledger/helpers/DirectedOfferHelpers.h>
 
+#include <tests/libxrpl/helpers/TxTest.h>
+
 #include <xrpl/basics/Number.h>
 #include <xrpl/basics/Slice.h>
 #include <xrpl/basics/base_uint.h>
@@ -30,7 +32,6 @@
 #include <boost/multiprecision/cpp_int.hpp>
 
 #include <gtest/gtest.h>
-#include <helpers/TxTest.h>
 
 #include <array>
 #include <cstddef>

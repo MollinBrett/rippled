@@ -1436,8 +1436,13 @@ class DirectedOfferPricing_test : public beast::unit_test::Suite
             wrapper[sfCounterpartyEntry.jsonName] = entry;
             json::Value tiers{json::ValueType::Array};
             tiers.append(wrapper);
+            // The local checks refuse the element at submission, before
+            // the engine sees the transaction. Transactor::preflight1
+            // refuses it (temMALFORMED) for a transaction that reaches the
+            // engine another way: see testArrayElementsInEngine in
+            // DirectedOfferMalformed_test.cpp.
             jv[sfPriceTiers.jsonName] = tiers;
-            env(jv, Counterparties({s.bob}), Ter(temMALFORMED));
+            env(jv, Counterparties({s.bob}), Ter(telENV_RPC_FAILED));
         }
 
         // A MinQuantity in another asset, of zero, or negative.

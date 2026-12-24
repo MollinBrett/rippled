@@ -5,6 +5,8 @@
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/protocol/STAmount.h>
 
+#include <boost/multiprecision/cpp_int.hpp>
+
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
@@ -18,7 +20,6 @@ namespace xrpl {
 
 /* The range for the mantissa when normalized */
 // log(2^63,10) ~ 18.96
-//
 static constexpr std::int64_t kMinMantissa = STAmount::kMinValue;
 static constexpr std::int64_t kMaxMantissa = STAmount::kMaxValue;
 /* The range for the exponent when normalized */

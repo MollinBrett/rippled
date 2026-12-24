@@ -447,7 +447,7 @@ class DirectedOfferInvariants_test : public InvariantsBase
     // sequence `seq` would store it: 20 USD in two tiers, for buyer and
     // other, linked from the seller's directory and, as it locks an IOU, from
     // the issuer's.
-    static SLE::pointer
+    static SLE::Pointer
     newOffer(Scene const& s, std::uint32_t seq)
     {
         auto sle =
@@ -468,7 +468,7 @@ class DirectedOfferInvariants_test : public InvariantsBase
     // 2 USD, linked from the buyer's and the seller's directories and from
     // the EUR issuer's, unless the seller is that issuer: then the seller's
     // link is the issuer's.
-    static SLE::pointer
+    static SLE::Pointer
     newBid(Scene const& s, jtx::Account const& owner, std::uint32_t seq)
     {
         auto sle = std::make_shared<SLE>(

@@ -32,7 +32,7 @@
 #include <xrpl/core/ServiceRegistry.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/OpenView.h>
-#include <xrpl/ledger/helpers/AccountRootHelpers.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Feature.h>
@@ -954,10 +954,8 @@ class LoanBroker_test : public beast::unit_test::Suite
         };
         auto const testZeroVaultID = [&](auto&& getTxJv) {
             auto jv = getTxJv();
-            // empty broker ID
             jv[sfVaultID] = "";
             env(jv, Ter(temINVALID));
-            // zero broker ID
             jv[sfVaultID] = to_string(UInt256{});
             // needs a flag to distinguish the parsed STTx from the prior
             // test
@@ -1115,8 +1113,8 @@ class LoanBroker_test : public beast::unit_test::Suite
                 env.close();
             }
 
-            auto const amt =
-                env.balance(alice) - accountReserve(*env.current(), alice.id(), env.journal);
+            auto const amt = env.balance(alice) -
+                AccountRootEntryR(alice.id(), *env.current(), env.journal).reserve();
             env(pay(alice, issuer, amt));
 
             // preclaim:: tecINSUFFICIENT_RESERVE
@@ -1947,10 +1945,11 @@ class LoanBroker_test : public beast::unit_test::Suite
         using namespace jtx;
 
         auto const fee = env.current()->fees().base;
-        env(pay(
-            alice,
-            sink,
-            env.balance(alice) - accountReserve(*env.current(), alice.id(), env.journal) - fee));
+        env(
+            pay(alice,
+                sink,
+                env.balance(alice) -
+                    AccountRootEntryR(alice.id(), *env.current(), env.journal).reserve() - fee));
         if (incrementsShort > 0)
             env(noop(alice), Fee(env.current()->fees().increment * incrementsShort));
         env.close();
@@ -4228,9 +4227,6 @@ public:
         testLoanBrokerDeleteRequireAuthMPT(all_ - featureMPTokensV2 - fixCleanup3_4_0);
 
         testLoanBrokerDeleteCoverPayoutMPT();
-
-        // TODO: Write clawback failure tests with an issuer / MPT that doesn't
-        // have the right flags set.
     }
 };
 

@@ -9,6 +9,7 @@
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/View.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/entries/EscrowEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/CredentialHelpers.h>
@@ -134,10 +135,10 @@ EscrowFinish::preflightSigValidated(PreflightContext const& ctx)
             }
         }
 
-        // The invalid flag also covers a bad fulfillment, so
-        // check the condition itself. This runs whether or not
-        // the flag was cached, so the result is the same on
-        // every node.
+        // The invalid flag also covers a mismatched fulfillment, so
+        // check the condition and the fulfillment themselves. This
+        // runs whether or not the flag was cached, so the result is
+        // the same on every node.
         if (any(flags & kSfCfInvalid) && ctx.rules.enabled(fixCleanup3_5_0))
         {
             using namespace xrpl::cryptoconditions;
@@ -148,6 +149,16 @@ EscrowFinish::preflightSigValidated(PreflightContext const& ctx)
             if (!condition)
             {
                 JLOG(ctx.j.debug()) << "Malformed condition during escrow finish: " << ec.message();
+                return temMALFORMED;
+            }
+
+            // This also rejects an oversized fulfillment: deserialize fails for any blob it
+            // cannot hold.
+            auto const fulfillment = Fulfillment::deserialize(*fb, ec);
+            if (!fulfillment)
+            {
+                JLOG(ctx.j.debug())
+                    << "Malformed fulfillment during escrow finish: " << ec.message();
                 return temMALFORMED;
             }
         }
@@ -282,7 +293,7 @@ EscrowFinish::doApply()
         return tecNO_PERMISSION;
 
     AccountID const destID = (*escrow)[sfDestination];
-    auto const sled = ctx_.view().peek(keylet::account(destID));
+    auto sled = AccountRootEntryW(destID, ctx_.view());
     if (ctx_.view().rules().enabled(featureSmartEscrow))
     {
         // NOTE: Escrow payments cannot be used to fund accounts.
@@ -436,7 +447,7 @@ EscrowFinish::doApply()
                     return escrowUnlockApplyHelper<T>(
                         ctx_.getApplyViewContext(),
                         lockedRate,
-                        sled,
+                        sled.mutableRawSle(),
                         preFeeBalance_,
                         amount,
                         issuer,
@@ -462,7 +473,7 @@ EscrowFinish::doApply()
         }
     }
 
-    ctx_.view().update(sled);
+    sled.updateInView();
 
     if (!recycleReserve)
     {
@@ -471,7 +482,7 @@ EscrowFinish::doApply()
     }
 
     // Remove escrow from ledger
-    escrow.erase();
+    escrow.eraseFromView();
     return tesSUCCESS;
 }
 

@@ -17,6 +17,8 @@
 #include <xrpl/basics/chrono.h>
 #include <xrpl/beast/unit_test/suite.h>
 #include <xrpl/json/json_value.h>
+#include <xrpl/ledger/ApplyView.h>
+#include <xrpl/ledger/OpenView.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
@@ -33,8 +35,11 @@
 #include <xrpl/protocol/TxFlags.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/XRPAmount.h>
+#include <xrpl/tx/apply.h>
+#include <xrpl/tx/applySteps.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -357,14 +362,19 @@ class DirectedOfferMalformed_test : public beast::unit_test::Suite
             Counterparties({s.bob}));
 
         // An element that is a CounterpartyEntry: alone, and after a real
-        // tier.
+        // tier. The local checks (passesLocalChecks, isArrayElementOkay)
+        // refuse an array element that is not the object its array declares,
+        // so the submission itself fails and the engine never sees the
+        // transaction. One that reaches the engine another way is refused by
+        // Transactor::preflight1 with temMALFORMED, which
+        // testArrayElementsInEngine pins.
         auto alone = create(s.alice, s.usd(30), xrpIssue(), {});
         alone[sfPriceTiers].append(counterpartyEntry(s.carol.human()));
-        refuse(env, temMALFORMED, alone, Counterparties({s.bob}));
+        refuse(env, telENV_RPC_FAILED, alone, Counterparties({s.bob}));
 
         auto second = create(s.alice, s.usd(30), xrpIssue(), {{s.usd(1), XRP(10)}});
         second[sfPriceTiers].append(counterpartyEntry(s.carol.human()));
-        refuse(env, temMALFORMED, second, Counterparties({s.bob}));
+        refuse(env, telENV_RPC_FAILED, second, Counterparties({s.bob}));
         env.close();
 
         expectFeesOnly(env, s.alice, before, 0);
@@ -602,15 +612,17 @@ class DirectedOfferMalformed_test : public beast::unit_test::Suite
         refuse(
             env, temMALFORMED, create(s.alice, s.usd(30), xrpIssue(), tiers), Counterparties(nine));
 
-        // An element that is a PriceTier: alone, and after a real entry.
+        // An element that is a PriceTier: alone, and after a real entry. The
+        // local checks refuse it at submission and Transactor::preflight1
+        // refuses it in the engine, as for PriceTiers in testCreateTierCount.
         auto alone = create(s.alice, s.usd(30), xrpIssue(), tiers);
         alone[sfCounterparties] = arrayOf({priceTier(s.usd(1), XRP(10))});
-        refuse(env, temMALFORMED, alone);
+        refuse(env, telENV_RPC_FAILED, alone);
 
         auto second = create(s.alice, s.usd(30), xrpIssue(), tiers);
         second[sfCounterparties] =
             arrayOf({counterpartyEntry(s.bob.human()), priceTier(s.usd(1), XRP(10))});
-        refuse(env, temMALFORMED, second);
+        refuse(env, telENV_RPC_FAILED, second);
 
         // The seller in its own list: alone, and after a real buyer.
         refuse(
@@ -1621,6 +1633,152 @@ class DirectedOfferMalformed_test : public beast::unit_test::Suite
         env.require(Balance(s.bob, s.usd(1'000)));
     }
 
+    // Pins the result that binds consensus for an array element that is not
+    // the object its array declares. A submitted transaction never gets that
+    // far: the local checks refuse it, as testCreateTierCount and
+    // testCreateBuyers show. One that reaches the engine another way, from a
+    // peer or in a proposed ledger, is refused by Transactor::preflight1
+    // with temMALFORMED, before DirectedOfferCreate::preflight reads the
+    // elements. That check is gated on fixCleanup3_5_0, and
+    // DirectedOfferCreate needs none of its own: without the amendment the
+    // transaction is disabled.
+    void
+    testArrayElementsInEngine(FeatureBitset features)
+    {
+        testcase("The engine refuses an array element of another type");
+        using namespace jtx;
+        using namespace directed_offer;
+
+        Env env{*this, features};
+        Setup const s{env};
+        auto const before = stateOf(env, s.alice);
+        std::vector<Tier> const tiers{{s.usd(1), XRP(10)}};
+
+        // A SignerEntry, which like a CounterpartyEntry has an Account.
+        json::Value signerEntry;
+        signerEntry[sfSignerEntry][sfAccount] = s.bob.human();
+        signerEntry[sfSignerEntry][sfSignerWeight] = 1;
+
+        struct Case
+        {
+            std::string name;
+            json::Value tx;
+            // What the local checks say of it; empty if they pass it.
+            std::string localReason;
+        };
+        std::vector<Case> cases;
+
+        // The control: one PriceTier and one CounterpartyEntry.
+        auto const wellFormed = [&] {
+            auto jv = create(s.alice, s.usd(30), xrpIssue(), tiers);
+            jv[sfCounterparties] = arrayOf({counterpartyEntry(s.bob.human())});
+            return jv;
+        };
+        cases.push_back({"well formed", wellFormed(), ""});
+        {
+            auto jv = wellFormed();
+            jv[sfPriceTiers] = arrayOf({counterpartyEntry(s.carol.human())});
+            cases.push_back(
+                {"PriceTiers holds a CounterpartyEntry",
+                 jv,
+                 "PriceTiers element is CounterpartyEntry."});
+        }
+        {
+            auto jv = wellFormed();
+            jv[sfPriceTiers].append(counterpartyEntry(s.carol.human()));
+            cases.push_back(
+                {"PriceTiers holds a PriceTier and a CounterpartyEntry",
+                 jv,
+                 "PriceTiers element is CounterpartyEntry."});
+        }
+        {
+            auto jv = wellFormed();
+            jv[sfCounterparties] = arrayOf({priceTier(s.usd(1), XRP(10))});
+            cases.push_back(
+                {"Counterparties holds a PriceTier", jv, "Counterparties element is PriceTier."});
+        }
+        {
+            auto jv = wellFormed();
+            jv[sfCounterparties].append(priceTier(s.usd(1), XRP(10)));
+            cases.push_back(
+                {"Counterparties holds a CounterpartyEntry and a PriceTier",
+                 jv,
+                 "Counterparties element is PriceTier."});
+        }
+        {
+            auto jv = wellFormed();
+            jv[sfCounterparties] = arrayOf({signerEntry});
+            cases.push_back(
+                {"Counterparties holds a SignerEntry",
+                 jv,
+                 "Counterparties element is SignerEntry."});
+        }
+
+        // Each transaction is built and signed, and never submitted.
+        std::vector<JTx> built;
+        for (auto const& test : cases)
+        {
+            bool const malformed = !test.localReason.empty();
+            auto jt = env.jt(test.tx);
+            if (!BEAST_EXPECTS(jt.stx != nullptr, test.name + ": could not be built"))
+                return;
+
+            // The local checks, which stop a submission.
+            std::string reason;
+            bool const passesLocal = passesLocalChecks(*jt.stx, reason);
+            BEAST_EXPECTS(passesLocal == !malformed, test.name + ": local checks");
+            BEAST_EXPECTS(reason == test.localReason, test.name + ": " + reason);
+
+            // The engine's preflight, which every validator runs.
+            TER const expected = malformed ? TER{temMALFORMED} : TER{tesSUCCESS};
+            auto const preflighted =
+                preflight(env.app(), env.current()->rules(), *jt.stx, TapNone, env.journal);
+            BEAST_EXPECTS(
+                preflighted.ter == expected,
+                test.name + ": preflight " + transToken(preflighted.ter));
+
+            // The whole engine, on a copy of the open ledger: a tem result
+            // is not applied, so it takes no fee and no sequence.
+            OpenView view(&*env.current());
+            auto const applied = xrpl::apply(env.app(), view, *jt.stx, TapNone, env.journal);
+            BEAST_EXPECTS(
+                applied.ter == expected, test.name + ": apply " + transToken(applied.ter));
+            BEAST_EXPECTS(applied.applied == !malformed, test.name + ": applied");
+            auto const offer = view.read(keylet(s.alice, before.seq));
+            BEAST_EXPECTS(static_cast<bool>(offer) == !malformed, test.name + ": offer");
+            auto const sleAlice = view.read(keylet::account(s.alice.id()));
+            if (!BEAST_EXPECT(sleAlice))
+                return;
+            BEAST_EXPECTS(
+                sleAlice->at(sfSequence) == before.seq + (malformed ? 0u : 1u),
+                test.name + ": sequence " + std::to_string(sleAlice->at(sfSequence)));
+
+            built.push_back(std::move(jt));
+        }
+
+        // Nothing was submitted, so the ledger is as it was.
+        env.close();
+        expectFeesOnly(env, s.alice, before, 0);
+        env.require(Balance(s.alice, s.usd(1'000)));
+        BEAST_EXPECT(!env.le(keylet(s.alice, before.seq)));
+
+        // Without fixCleanup3_5_0 the engine's element check is off, and so
+        // is the transaction: no ledger relies on a check in the transactor.
+        env.disableFeature(fixCleanup3_5_0);
+        env.close();
+        BEAST_EXPECT(!env.enabled(fixCleanup3_5_0));
+        BEAST_EXPECT(env.enabled(featureDirectedOffer));
+        for (std::size_t i = 0; i < built.size(); ++i)
+        {
+            auto const preflighted =
+                preflight(env.app(), env.current()->rules(), *built[i].stx, TapNone, env.journal);
+            BEAST_EXPECTS(
+                preflighted.ter == temDISABLED,
+                cases[i].name + ": preflight without fixCleanup3_5_0 " +
+                    transToken(preflighted.ter));
+        }
+    }
+
     void
     testWithFeats(FeatureBitset features)
     {
@@ -1645,6 +1803,7 @@ class DirectedOfferMalformed_test : public beast::unit_test::Suite
         testMptAmounts(features);
         testMptAboveMaximum(features, true);
         testMptAboveMaximum(features, false);
+        testArrayElementsInEngine(features);
     }
 
 public:

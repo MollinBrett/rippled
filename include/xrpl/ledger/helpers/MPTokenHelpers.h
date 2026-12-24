@@ -3,6 +3,7 @@
 #include <xrpl/beast/utility/Journal.h>
 #include <xrpl/ledger/ApplyView.h>
 #include <xrpl/ledger/ReadView.h>
+#include <xrpl/ledger/entries/AccountRootEntry.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Asset.h>
@@ -53,8 +54,9 @@ isIndividualFrozen(SLE const& mptSle);
 /**
  * Returns true if @p account cannot send or receive tokens of @p mptIssue
  * because a freeze applies. This is the complete check callers should use
- * before moving MPT value: it combines @ref isGlobalFrozen (issuance-level
- * lock), @ref isIndividualFrozen (per-holder lock bit), and the transitive
+ * before moving MPT value: it combines
+ * @ref isGlobalFrozen(ReadView const&, MPTIssue const&) (issuance-level lock),
+ * @ref isIndividualFrozen (per-holder lock bit), and the transitive
  * vault pseudo-account check (if @p mptIssue is a vault share, the underlying
  * asset is checked, and so on recursively up to @c maxAssetCheckDepth).
  *
@@ -287,7 +289,7 @@ createMPToken(
     ApplyView& view,
     MPTID const& mptIssuanceID,
     AccountID const& account,
-    SLE::Ref sponsorSle,
+    AccountRootEntryW const* sponsor,
     std::uint32_t const flags);
 
 TER
@@ -295,7 +297,7 @@ checkCreateMPT(
     xrpl::ApplyView& view,
     xrpl::MPTIssue const& mptIssue,
     xrpl::AccountID const& holder,
-    SLE::Ref sponsorSle,
+    AccountRootEntryW* sponsor,
     std::uint32_t flags,
     beast::Journal j);
 
