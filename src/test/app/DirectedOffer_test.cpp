@@ -333,17 +333,30 @@ class DirectedOffer_test : public beast::unit_test::Suite
     void
     testRequiredAmendments(FeatureBitset features)
     {
-        testcase("Requires the token escrow fixes");
+        testcase("Requires the token escrow amendments and fixes");
         using namespace jtx;
         using namespace directed_offer;
 
-        for (auto const& feature : {fixTokenEscrowV1, fixCleanup3_4_0})
+        // Each of the seven amendments directedOfferFeaturesEnabled requires.
+        for (auto const& feature :
+             {featureTokenEscrow,
+              featureMPTokensV1,
+              fixTokenEscrowV1,
+              fixCleanup3_1_3,
+              fixCleanup3_2_0,
+              fixCleanup3_4_0,
+              fixCleanup3_5_0})
         {
             Env env{*this, features - feature};
             IouSetup const s{env};
+            BEAST_EXPECTS(!env.enabled(feature), featureToName(feature));
+            BEAST_EXPECT(env.enabled(featureDirectedOffer));
             env(create(s.alice, s.usd(10), xrpIssue(), {{s.usd(1), XRP(1)}}),
                 Counterparties({s.bob}),
                 Ter(temDISABLED));
+            env.close();
+            env.require(Balance(s.alice, s.usd(1'000)));
+            BEAST_EXPECTS(env.ownerCount(s.alice) == 1, std::to_string(env.ownerCount(s.alice)));
         }
     }
 

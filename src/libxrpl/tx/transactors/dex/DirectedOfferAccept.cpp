@@ -18,15 +18,19 @@
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Issue.h>
 #include <xrpl/protocol/LedgerFormats.h>
-#include <xrpl/protocol/MPTAmount.h>
-#include <xrpl/protocol/MPTIssue.h>
-#include <xrpl/protocol/Protocol.h>
+#include <xrpl/protocol/Rate.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
+#include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/Transactor.h>
+#include <xrpl/tx/invariants/DirectedOfferInvariant.h>
+
+#include <optional>
+#include <stdexcept>
+#include <utility>
 
 namespace xrpl {
 
@@ -34,7 +38,10 @@ namespace {
 
 // What the buyer parts with to pay @p price: the price plus the issuer's
 // transfer fee, which is waived when the buyer or the seller is the issuer.
-STAmount
+// Computed as the send computes it: an IOU fee rounds to nearest, an MPT fee
+// rounds up. Returns std::nullopt when the cost is beyond what the payment
+// asset can represent.
+[[nodiscard]] std::optional<STAmount>
 buyerCost(
     ReadView const& view,
     STAmount const& price,
@@ -48,14 +55,22 @@ buyerCost(
     if (buyer == issuer || seller == issuer)
         return price;
 
-    return addTransferFee(price, transferRate(view, price));
+    Rate const rate = transferRate(view, price);
+    try
+    {
+        return price.holds<Issue>() ? multiply(price, rate) : addTransferFee(price, rate);
+    }
+    catch (std::runtime_error const&)
+    {
+        return std::nullopt;
+    }
 }
 
 // A purchase debits the buyer in one IOU and credits it in another. When the
 // two share a currency code, the freeze invariant reads them as one currency
 // passing through the buyer, and applies the freeze flags the buyer itself
 // set. Refuse that purchase here, with a result the buyer can act on.
-TER
+[[nodiscard]] TER
 checkBuyerOwnFreeze(
     ReadView const& view,
     AccountID const& buyer,
@@ -67,8 +82,10 @@ checkBuyerOwnFreeze(
 
     auto const& soldIssue = sold.get<Issue>();
     auto const& paymentIssue = payment.get<Issue>();
-    if (soldIssue.currency != paymentIssue.currency || buyer == soldIssue.account ||
-        buyer == paymentIssue.account)
+    // A buyer that issues the sold asset has no line of its own in it. One
+    // that issues the payment asset still receives the sold asset on a line
+    // the invariant reads under the buyer's own currency.
+    if (soldIssue.currency != paymentIssue.currency || buyer == soldIssue.account)
         return tesSUCCESS;
 
     auto const sleBuyer = view.read(keylet::account(buyer));
@@ -84,7 +101,7 @@ checkBuyerOwnFreeze(
 
 // The seller takes a buyer's bid: both legs are already locked, so only who
 // may take it and whether each locked leg can still be released are checked.
-TER
+[[nodiscard]] TER
 preclaimTakeCounter(PreclaimContext const& ctx, UInt256 const& counterID)
 {
     DirectedOfferCounterEntryR const counter(counterID, ctx.view);
@@ -147,6 +164,62 @@ preclaimTakeCounter(PreclaimContext const& ctx, UInt256 const& counterID)
         ctx.view, buyer, seller, counter->at(sfAmount), counter->at(~sfTransferRate), true, ctx.j);
 }
 
+// Whether an accept left the offer in @p change as a delivery of @p quantity
+// must: reduced by exactly that quantity, or closed because nothing, or less
+// than the first tier, was left. A closed offer returns what is left to its
+// owner.
+[[nodiscard]] bool
+isOfferReducedBy(DirectedOfferChange const& change, STAmount const& quantity, beast::Journal j)
+{
+    if (!change.before)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept created a DirectedOffer";
+        return false;
+    }
+
+    // The asset is compared first: amounts in two assets neither order nor
+    // subtract.
+    STAmount const previous = change.before->at(sfAmount);
+    if (quantity.asset() != previous.asset())
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept delivered a quantity that is "
+                           "not in the DirectedOffer's asset";
+        return false;
+    }
+
+    if (change.isDelete)
+    {
+        if (previous < quantity)
+        {
+            JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept closed a DirectedOffer "
+                               "holding less than the quantity delivered";
+            return false;
+        }
+
+        // An offer closes only when nothing is left, or when what is left is
+        // below the first tier and goes back to its owner.
+        auto const& tiers = change.before->getFieldArray(sfPriceTiers);
+        STAmount const left = previous - quantity;
+        if (left != beast::kZero && (tiers.empty() || left >= tiers.begin()->at(sfMinQuantity)))
+        {
+            JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept closed a DirectedOffer "
+                               "that still held a quantity someone could buy";
+            return false;
+        }
+        return true;
+    }
+
+    STAmount const remaining = change.after->at(sfAmount);
+    if (remaining.asset() != previous.asset() || previous - remaining != quantity)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept did not reduce the "
+                           "DirectedOffer by exactly the quantity delivered";
+        return false;
+    }
+
+    return true;
+}
+
 }  // namespace
 
 TxConsequences
@@ -198,8 +271,7 @@ DirectedOfferAccept::preflight(PreflightContext const& ctx)
         return temMALFORMED;
     }
 
-    if (*quantity <= beast::kZero ||
-        (quantity->holds<MPTIssue>() && quantity->mpt() > MPTAmount{kMaxMpTokenAmount}))
+    if (!isValidDirectedOfferAmount(*quantity))
     {
         JLOG(ctx.j.debug()) << "Malformed transaction: bad quantity " << quantity->getFullText();
         return temBAD_AMOUNT;
@@ -266,19 +338,26 @@ DirectedOfferAccept::preclaim(PreclaimContext const& ctx)
         return price.error();
     }
 
-    STAmount const cost = buyerCost(ctx.view, *price, buyer, seller);
-    if (auto const sendMax = ctx.tx[~sfSendMax])
+    auto const sendMax = ctx.tx[~sfSendMax];
+    if (sendMax && sendMax->asset() != paymentAsset)
     {
-        if (sendMax->asset() != paymentAsset)
-        {
-            JLOG(ctx.j.debug()) << "SendMax is not in the payment asset.";
-            return tecWRONG_ASSET;
-        }
-        if (cost > *sendMax)
-        {
-            JLOG(ctx.j.debug()) << "Cost " << cost.getFullText() << " is more than SendMax.";
-            return tecPATH_PARTIAL;
-        }
+        JLOG(ctx.j.debug()) << "SendMax is not in the payment asset.";
+        return tecWRONG_ASSET;
+    }
+
+    auto const optCost = buyerCost(ctx.view, *price, buyer, seller);
+    if (!optCost)
+    {
+        JLOG(ctx.j.debug()) << "Price " << price->getFullText()
+                            << " with its transfer fee cannot be represented.";
+        return tecPRECISION_LOSS;
+    }
+
+    STAmount const& cost = *optCost;
+    if (sendMax && cost > *sendMax)
+    {
+        JLOG(ctx.j.debug()) << "Cost " << cost.getFullText() << " is more than SendMax.";
+        return tecPATH_PARTIAL;
     }
 
     // Payment leg: the asset may be traded, nothing on either side is frozen
@@ -394,14 +473,7 @@ DirectedOfferAccept::doApply()
     // an XRP payment.
     XRPAmount const buyerXrp = isXRP(*price) ? preFeeBalance_ - price->xrp() : preFeeBalance_;
     auto const ter = deliverDirectedOffer(
-        ctx_.getApplyViewContext(),
-        offer.mutableRawSle(),
-        sleBuyer,
-        buyerXrp,
-        quantity,
-        true,
-        preFeeBalance_,
-        j_);
+        ctx_.getApplyViewContext(), offer.mutableRawSle(), sleBuyer, buyerXrp, quantity, true, j_);
     view().update(sleBuyer);
     return ter;
 }
@@ -447,10 +519,9 @@ DirectedOfferAccept::takeCounter(UInt256 const& counterID)
             sleBuyer->at(sfBalance).value().xrp(),
             quantity,
             false,
-            preFeeBalance_,
             j_);
         !isTesSuccess(ter))
-        return ter;
+        return ter;  // LCOV_EXCL_LINE
     view().update(sleBuyer);
 
     // Payment leg: release the locked payment to the seller, who submits and
@@ -460,20 +531,119 @@ DirectedOfferAccept::takeCounter(UInt256 const& counterID)
 }
 
 void
-DirectedOfferAccept::visitInvariantEntry(bool, SLE::ConstRef, SLE::ConstRef)
+DirectedOfferAccept::visitInvariantEntry(bool isDelete, SLE::ConstRef before, SLE::ConstRef after)
 {
-    // No transaction-specific invariants yet (future work).
+    invariantChanges_.visit(isDelete, before, after);
 }
 
 bool
 DirectedOfferAccept::finalizeInvariants(
-    STTx const&,
-    TER,
+    STTx const& tx,
+    TER result,
     XRPAmount,
     ReadView const&,
-    beast::Journal const&)
+    beast::Journal const& j)
 {
-    // No transaction-specific invariants yet (future work).
+    // Taken out of the member, so that a second pass over this transactor
+    // starts from what that pass visits.
+    auto const changes = std::exchange(invariantChanges_, {});
+
+    // A transaction that failed leaves both entry types alone.
+    if (!isTesSuccess(result))
+    {
+        if (!changes.empty())
+        {
+            JLOG(j.fatal()) << "Invariant failed: a failed DirectedOfferAccept changed a "
+                               "DirectedOffer or DirectedOfferCounter";
+            return false;
+        }
+        return true;
+    }
+
+    auto const offerID = tx[~sfDirectedOfferID];
+    auto const counterID = tx[~sfDirectedOfferCounterID];
+    if (static_cast<bool>(offerID) == static_cast<bool>(counterID))
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept does not name exactly one of a "
+                           "DirectedOffer and a DirectedOfferCounter";
+        return false;
+    }
+
+    if (changes.offers().size() != 1)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept changed "
+                        << changes.offers().size() << " DirectedOffer entries";
+        return false;
+    }
+    auto const& [offerKey, offerChange] = *changes.offers().begin();
+
+    if (offerID)
+    {
+        // A purchase reduces the named offer by exactly the quantity bought,
+        // or closes it, and changes no bid.
+        if (!changes.counters().empty())
+        {
+            JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept purchase changed a "
+                               "DirectedOfferCounter";
+            return false;
+        }
+
+        auto const quantity = tx[~sfQuantity];
+        if (offerKey != *offerID || !quantity)
+        {
+            JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept purchase changed a "
+                               "DirectedOffer the transaction does not name";
+            return false;
+        }
+
+        return isOfferReducedBy(offerChange, *quantity, j);
+    }
+
+    // Taking a bid deletes exactly that bid, and reduces the offer it is
+    // against by exactly the quantity it asks for, or closes it. Only the
+    // offer's seller takes a bid.
+    if (changes.counters().size() != 1)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept changed "
+                        << changes.counters().size() << " DirectedOfferCounter entries";
+        return false;
+    }
+
+    auto const& [counterKey, counterChange] = *changes.counters().begin();
+    if (counterKey != *counterID || !counterChange.isDelete || !counterChange.before)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept did not delete the "
+                           "DirectedOfferCounter the transaction names";
+        return false;
+    }
+
+    // The bid as it stood before the transaction: the erased SLE may differ.
+    SLE const& counter = *counterChange.before;
+    if (!counter.isFieldPresent(sfDestinationNode))
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept took a DirectedOfferCounter "
+                           "that was detached from the seller";
+        return false;
+    }
+
+    if (offerKey != counter.at(sfDirectedOfferID))
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept changed a DirectedOffer the "
+                           "taken DirectedOfferCounter is not against";
+        return false;
+    }
+
+    if (!isOfferReducedBy(offerChange, counter.at(sfQuantity), j))
+        return false;
+
+    // isOfferReducedBy established that the offer existed before.
+    if (tx[sfAccount] != offerChange.before->at(sfAccount))
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferAccept took a DirectedOfferCounter "
+                           "for an account that is not the offer's seller";
+        return false;
+    }
+
     return true;
 }
 

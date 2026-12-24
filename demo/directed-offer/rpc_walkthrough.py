@@ -140,7 +140,7 @@ def main():
         {
             "TransactionType": "MPTokenIssuanceCreate",
             "Account": issuer["address"],
-            "Flags": 0x08 | 0x20,
+            "Flags": 0x08 | 0x10 | 0x20,
             "AssetScale": 0,
             "MPTokenMetadata": "41434D453331",
         },

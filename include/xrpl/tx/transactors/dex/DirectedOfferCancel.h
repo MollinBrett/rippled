@@ -7,11 +7,17 @@
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/ApplyContext.h>
 #include <xrpl/tx/Transactor.h>
+#include <xrpl/tx/invariants/DirectedOfferInvariant.h>
 
 namespace xrpl {
 
 class DirectedOfferCancel : public Transactor
 {
+private:
+    // The DirectedOffer and DirectedOfferCounter entries this transaction
+    // touched, collected for finalizeInvariants.
+    DirectedOfferChanges invariantChanges_;
+
 public:
     static constexpr auto kConsequencesFactory = ConsequencesFactoryType::Normal;
 

@@ -409,8 +409,13 @@ ValidMPTIssuance::finalize(
             // AMMCreate may auto-create up to two MPT objects:
             //   - one per asset side in an MPT/MPT AMM, or one in an IOU/MPT AMM.
             // CheckCash may auto-create at most one MPT object for the receiver.
+            // DirectedOfferAccept may auto-create at most one MPT object, for
+            // its submitter: the buyer's holding of the sold asset in a
+            // purchase, or the seller's holding of the payment asset when it
+            // takes a bid.
             if ((txnType == ttAMM_CREATE && mptokensCreated_ > 2) ||
-                (txnType == ttCHECK_CASH && mptokensCreated_ > 1))
+                (txnType == ttCHECK_CASH && mptokensCreated_ > 1) ||
+                (txnType == ttDIRECTED_OFFER_ACCEPT && mptokensCreated_ > 1))
             {
                 JLOG(j.fatal()) << "Invariant failed: MPT authorize "
                                    "succeeded but created bad number of mptokens";
@@ -969,9 +974,12 @@ ValidMPTTransfer::finalize(
     // equivalent and rationale.
     auto const loanDefaultAccounts = getLoanDefaultFreezeExemptAccounts(view, tx);
 
-    // DEX transactions (AMM[Create,Deposit], cross-currency payments, offer creates) are
-    // subject to the MPTCanTrade flag in addition to the standard transfer rules.
-    // A payment is only DEX if it is a cross-currency payment.
+    // DEX transactions (AMM[Create,Deposit], cross-currency payments, offer creates,
+    // DirectedOffer accepts) are subject to the MPTCanTrade flag in addition to the
+    // standard transfer rules. A payment is only DEX if it is a cross-currency payment.
+    // A DirectedOfferAccept exchanges one asset for another. This covers the payment leg of a
+    // purchase, the one leg that moves an MPT between two holders' balances. The legs released
+    // from a lock have a receiver and no sender here, and rely on the preclaim check alone.
     auto const txnType = tx.getTxnType();
     auto const isDEX = [&] {
         if (txnType == ttPAYMENT)
@@ -981,7 +989,8 @@ ValidMPTTransfer::finalize(
             auto const amount = tx[sfAmount];
             return tx[~sfSendMax].value_or(amount).asset() != amount.asset();
         }
-        return txnType == ttAMM_CREATE || txnType == ttAMM_DEPOSIT || txnType == ttOFFER_CREATE;
+        return txnType == ttAMM_CREATE || txnType == ttAMM_DEPOSIT || txnType == ttOFFER_CREATE ||
+            txnType == ttDIRECTED_OFFER_ACCEPT;
     }();
 
     auto const fix340Enabled = view.rules().enabled(fixCleanup3_4_0);

@@ -22,12 +22,12 @@ namespace xrpl {
 /**
  * The most price tiers a DirectedOffer may carry.
  */
-constexpr std::size_t kMaxDirectedOfferTiers = 8;
+inline constexpr std::size_t kMaxDirectedOfferTiers = 8;
 
 /**
  * The most accounts a DirectedOffer may name as counterparties.
  */
-constexpr std::size_t kMaxDirectedOfferCounterparties = 8;
+inline constexpr std::size_t kMaxDirectedOfferCounterparties = 8;
 
 /**
  * Whether the amendments the DirectedOffer lock and release depend on are
@@ -36,8 +36,9 @@ constexpr std::size_t kMaxDirectedOfferCounterparties = 8;
  * The offer locks and releases its asset through the token-escrow helpers.
  * Their MPT accounting is only exact with fixTokenEscrowV1 and
  * fixCleanup3_4_0, an MPToken holding a locked amount can only not be deleted
- * with fixCleanup3_1_3, and the transfer fee a payment debits only matches
- * the fee the accept checks against SendMax with fixCleanup3_5_0.
+ * with fixCleanup3_1_3, an out-of-range amount is only refused everywhere
+ * with fixCleanup3_2_0, and the transfer fee an MPT payment debits only
+ * matches the fee the accept checks against SendMax with fixCleanup3_5_0.
  */
 [[nodiscard]] bool
 directedOfferFeaturesEnabled(Rules const& rules);
@@ -223,9 +224,10 @@ lockDirectedOfferAmount(
  * transfer rate locked at creation, and reduces the offer. The offer closes
  * when nothing is left. When what is left is below the first tier's
  * MinQuantity, the offer closes and returns the remainder if the seller can
- * receive it; otherwise the delivery still succeeds and the remainder stays in
- * the offer for the seller to cancel, so a purchase never fails for a reason
- * on the seller's side.
+ * receive it into a holding it already has; otherwise the delivery still
+ * succeeds and the remainder stays in the offer for the seller to cancel. A
+ * delivery never creates the seller's holding, whoever submits it, so it never
+ * fails on the seller's trust line, authorization or reserve.
  *
  * @param ctx The apply view and transaction.
  * @param offer The DirectedOffer to deliver from.
@@ -234,8 +236,6 @@ lockDirectedOfferAmount(
  * @param quantity The quantity of the sold asset to deliver.
  * @param buyerSubmits Whether the buyer submits the transaction, and so may
  *        have its holding created. Otherwise the seller submits it.
- * @param preFeeBalance The submitter's XRP balance before the fee, used if
- *        closing must re-create the seller's holding.
  * @param j Journal for logging.
  */
 [[nodiscard]] TER
@@ -246,7 +246,6 @@ deliverDirectedOffer(
     XRPAmount buyerXrp,
     STAmount const& quantity,
     bool buyerSubmits,
-    XRPAmount preFeeBalance,
     beast::Journal j);
 
 /**
@@ -304,9 +303,11 @@ closeDirectedOfferCounter(
  *
  * Used when a bid is cancelled by someone other than its owner and the locked
  * payment cannot be returned, because the owner's holding is gone. The bid
- * leaves the seller's directory, so it no longer blocks the seller's account
- * deletion, and can no longer be taken. It stays in the buyer's directory,
- * still holding the payment, until the buyer cancels it.
+ * loses sfDestinationNode and can no longer be taken. It leaves the seller's
+ * directory, so it no longer blocks the seller's account deletion, unless the
+ * seller issued the locked IOU: then the link is kept as sfIssuerNode, because
+ * the issuer still owes the locked amount. The bid stays in the buyer's
+ * directory, still holding the payment, until it can be cancelled.
  *
  * @return tesSUCCESS if the bid was detached; tecNO_PERMISSION if it already
  *         was, so the transaction would change nothing.

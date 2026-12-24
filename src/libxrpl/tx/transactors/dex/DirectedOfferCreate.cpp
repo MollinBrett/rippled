@@ -17,22 +17,23 @@
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Asset.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/Issue.h>
 #include <xrpl/protocol/Keylet.h>
-#include <xrpl/protocol/MPTAmount.h>
 #include <xrpl/protocol/MPTIssue.h>
-#include <xrpl/protocol/Protocol.h>
-#include <xrpl/protocol/Rate.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STArray.h>
 #include <xrpl/protocol/STIssue.h>
+#include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/UintTypes.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/Transactor.h>
 
+#include <optional>
 #include <set>
+#include <utility>
 #include <variant>
 
 namespace xrpl {
@@ -212,16 +213,27 @@ DirectedOfferCreate::preclaim(PreclaimContext const& ctx)
     }
 
     // The sold asset is locked under the same issuer controls as a token
-    // escrow, with the seller standing in for the destination.
+    // escrow. The issuer stands in for the destination, so that this checks
+    // the seller alone: whether the asset can move to each buyer is checked
+    // below for a named buyer. The members of a domain can be anyone, so an
+    // MPT offered to a domain must be transferable between holders.
     if (!isXRP(amount))
     {
+        AccountID const issuer = amount.getIssuer();
         if (auto const ter = std::visit(
                 [&]<class T>(T const&) {
-                    return escrowLockPreclaimHelper<T>(ctx.view, account, account, amount, ctx.j);
+                    return escrowLockPreclaimHelper<T>(ctx.view, account, issuer, amount, ctx.j);
                 },
                 amount.asset().value());
             !isTesSuccess(ter))
             return ter;
+
+        if (ctx.tx.isFieldPresent(sfDomainID) && amount.holds<MPTIssue>())
+        {
+            if (auto const ter = canTransfer(ctx.view, amount.asset(), account, account);
+                !isTesSuccess(ter))
+                return ter;
+        }
     }
 
     // A DirectedOffer exchanges one asset for another, so an MPT on either leg
@@ -327,20 +339,90 @@ DirectedOfferCreate::doApply()
 }
 
 void
-DirectedOfferCreate::visitInvariantEntry(bool, SLE::ConstRef, SLE::ConstRef)
+DirectedOfferCreate::visitInvariantEntry(bool isDelete, SLE::ConstRef before, SLE::ConstRef after)
 {
-    // No transaction-specific invariants yet (future work).
+    invariantChanges_.visit(isDelete, before, after);
 }
 
 bool
 DirectedOfferCreate::finalizeInvariants(
-    STTx const&,
-    TER,
+    STTx const& tx,
+    TER result,
     XRPAmount,
     ReadView const&,
-    beast::Journal const&)
+    beast::Journal const& j)
 {
-    // No transaction-specific invariants yet (future work).
+    // Taken out of the member, so that a second pass over this transactor
+    // starts from what that pass visits.
+    auto const changes = std::exchange(invariantChanges_, {});
+
+    // A transaction that failed leaves both entry types alone.
+    if (!isTesSuccess(result))
+    {
+        if (!changes.empty())
+        {
+            JLOG(j.fatal()) << "Invariant failed: a failed DirectedOfferCreate changed a "
+                               "DirectedOffer or DirectedOfferCounter";
+            return false;
+        }
+        return true;
+    }
+
+    // Exactly one DirectedOffer is created, the one this transaction keys,
+    // holding what the transaction locks. Nothing else of either type changes.
+    if (!changes.counters().empty())
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCreate changed a DirectedOfferCounter";
+        return false;
+    }
+
+    if (changes.offers().size() != 1)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCreate changed "
+                        << changes.offers().size() << " DirectedOffer entries";
+        return false;
+    }
+
+    auto const& [key, change] = *changes.offers().begin();
+    if (change.before || change.isDelete)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCreate modified or deleted a "
+                           "DirectedOffer";
+        return false;
+    }
+
+    AccountID const account = tx[sfAccount];
+    if (key != keylet::directedOffer(account, tx.getSeqProxy()).key)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCreate created a DirectedOffer at an "
+                           "index the transaction does not key";
+        return false;
+    }
+
+    SLE const& offer = *change.after;
+    if (offer.at(sfAccount) != account || offer.at(sfAmount) != tx[sfAmount])
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCreate created a DirectedOffer with "
+                           "another Account or Amount than the transaction's";
+        return false;
+    }
+
+    // The terms are the ones the transaction signed. An absent field equals
+    // an absent field.
+    auto const sameArray = [&](SField const& field) {
+        if (tx.isFieldPresent(field) != offer.isFieldPresent(field))
+            return false;
+        return !tx.isFieldPresent(field) || tx.getFieldArray(field) == offer.getFieldArray(field);
+    };
+    if (offer.at(sfPaymentAsset) != tx[sfPaymentAsset] || !sameArray(sfPriceTiers) ||
+        !sameArray(sfCounterparties) || offer.at(~sfDomainID) != tx[~sfDomainID] ||
+        offer.at(~sfExpiration) != tx[~sfExpiration])
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCreate created a DirectedOffer with "
+                           "other terms than the transaction's";
+        return false;
+    }
+
     return true;
 }
 

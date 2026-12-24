@@ -37,6 +37,8 @@ Version 3.5.0 is not yet released.
 - `ledger_entry`: Add full support for checks, NFT offers, payment channels, and signer lists. ([#6319](https://github.com/XRPLF/rippled/pull/6319))
 - `ledger_entry`, `account_objects`: Add the `directed_offer` ledger entry type, gated by the `DirectedOffer` amendment. `ledger_entry` accepts `directed_offer` as an object ID, or as an object with `account` and `seq`.
 - `ledger_entry`, `account_objects`: Add the `directed_offer_counter` ledger entry type, gated by the `DirectedOffer` amendment. `ledger_entry` accepts `directed_offer_counter` as an object ID, or as an object with `account` and `seq`.
+- `gateway_balances`: The `locked` object also counts IOUs issued by the account that are locked in `DirectedOffer` and `DirectedOfferCounter` entries, as it does escrows (`DirectedOffer` amendment).
+- `account_objects`: `deletion_blockers_only` also returns `directed_offer` and `directed_offer_counter` entries, which block `AccountDelete`.
 
 ### Bugfixes in 3.5.0
 

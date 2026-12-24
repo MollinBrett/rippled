@@ -18,12 +18,10 @@
 #include <xrpl/protocol/Asset.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Keylet.h>
-#include <xrpl/protocol/MPTAmount.h>
-#include <xrpl/protocol/MPTIssue.h>
-#include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/Rate.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
+#include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
@@ -31,6 +29,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <variant>
 
 namespace xrpl {
@@ -233,20 +232,80 @@ DirectedOfferCounterCreate::doApply()
 }
 
 void
-DirectedOfferCounterCreate::visitInvariantEntry(bool, SLE::ConstRef, SLE::ConstRef)
+DirectedOfferCounterCreate::visitInvariantEntry(
+    bool isDelete,
+    SLE::ConstRef before,
+    SLE::ConstRef after)
 {
-    // No transaction-specific invariants yet (future work).
+    invariantChanges_.visit(isDelete, before, after);
 }
 
 bool
 DirectedOfferCounterCreate::finalizeInvariants(
-    STTx const&,
-    TER,
+    STTx const& tx,
+    TER result,
     XRPAmount,
     ReadView const&,
-    beast::Journal const&)
+    beast::Journal const& j)
 {
-    // No transaction-specific invariants yet (future work).
+    // Taken out of the member, so that a second pass over this transactor
+    // starts from what that pass visits.
+    auto const changes = std::exchange(invariantChanges_, {});
+
+    // A transaction that failed leaves both entry types alone.
+    if (!isTesSuccess(result))
+    {
+        if (!changes.empty())
+        {
+            JLOG(j.fatal()) << "Invariant failed: a failed DirectedOfferCounterCreate changed a "
+                               "DirectedOffer or DirectedOfferCounter";
+            return false;
+        }
+        return true;
+    }
+
+    // Exactly one DirectedOfferCounter is created, the one this transaction
+    // keys, carrying the bid the transaction makes. No offer changes.
+    if (!changes.offers().empty())
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCounterCreate changed a DirectedOffer";
+        return false;
+    }
+
+    if (changes.counters().size() != 1)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCounterCreate changed "
+                        << changes.counters().size() << " DirectedOfferCounter entries";
+        return false;
+    }
+
+    auto const& [key, change] = *changes.counters().begin();
+    if (change.before || change.isDelete)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCounterCreate modified or deleted a "
+                           "DirectedOfferCounter";
+        return false;
+    }
+
+    AccountID const account = tx[sfAccount];
+    if (key != keylet::directedOfferCounter(account, tx.getSeqProxy()).key)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCounterCreate created a "
+                           "DirectedOfferCounter at an index the transaction does not key";
+        return false;
+    }
+
+    SLE const& counter = *change.after;
+    if (counter.at(sfAccount) != account ||
+        counter.at(sfDirectedOfferID) != tx[sfDirectedOfferID] ||
+        counter.at(sfQuantity) != tx[sfQuantity] || counter.at(sfAmount) != tx[sfAmount] ||
+        counter.at(~sfExpiration) != tx[~sfExpiration])
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCounterCreate created a "
+                           "DirectedOfferCounter that is not the transaction's bid";
+        return false;
+    }
+
     return true;
 }
 

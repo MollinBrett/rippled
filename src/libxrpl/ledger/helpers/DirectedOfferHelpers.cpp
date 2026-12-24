@@ -1,8 +1,11 @@
 #include <xrpl/ledger/helpers/DirectedOfferHelpers.h>
 
 #include <xrpl/basics/Log.h>
+#include <xrpl/beast/utility/Journal.h>
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/beast/utility/instrumentation.h>
+#include <xrpl/ledger/ApplyView.h>
+#include <xrpl/ledger/ReadView.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
 #include <xrpl/ledger/helpers/EscrowHelpers.h>
@@ -10,6 +13,8 @@
 #include <xrpl/ledger/helpers/PermissionedDEXHelpers.h>
 #include <xrpl/ledger/helpers/SponsorHelpers.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
+#include <xrpl/protocol/AccountID.h>
+#include <xrpl/protocol/Asset.h>
 #include <xrpl/protocol/Feature.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/Issue.h>
@@ -17,12 +22,22 @@
 #include <xrpl/protocol/MPTIssue.h>
 #include <xrpl/protocol/Protocol.h>
 #include <xrpl/protocol/Rate.h>
+#include <xrpl/protocol/Rules.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STAmount.h>
+#include <xrpl/protocol/STArray.h>
+#include <xrpl/protocol/STLedgerEntry.h>
+#include <xrpl/protocol/STObject.h>
+#include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/UintTypes.h>
+#include <xrpl/protocol/XRPAmount.h>
 
 #include <boost/multiprecision/cpp_int.hpp>
 
 #include <algorithm>
+#include <cstdint>
+#include <expected>
+#include <optional>
 #include <variant>
 
 namespace xrpl {
@@ -30,25 +45,25 @@ namespace xrpl {
 namespace {
 
 // The result for a holding that is missing and cannot be created.
-TER
+[[nodiscard]] TER
 missingHolding(Asset const& asset)
 {
     return asset.holds<Issue>() ? TER{tecNO_LINE} : TER{tecOBJECT_NOT_FOUND};
 }
 
 // Remove a DirectedOffer or DirectedOfferCounter from one account's directory.
-TER
+[[nodiscard]] TER
 unlinkEntry(
     ApplyView& view,
     AccountID const& account,
     std::uint64_t page,
-    SLE::Ref entry,
+    SLE const& entry,
     beast::Journal j)
 {
-    if (!view.dirRemove(keylet::ownerDir(account), page, entry->key(), true))
+    if (!view.dirRemove(keylet::ownerDir(account), page, entry.key(), true))
     {
         // LCOV_EXCL_START
-        JLOG(j.fatal()) << "Unable to remove " << entry->key() << " from the directory of "
+        JLOG(j.fatal()) << "Unable to remove " << entry.key() << " from the directory of "
                         << account;
         return tefBAD_LEDGER;
         // LCOV_EXCL_STOP
@@ -59,7 +74,7 @@ unlinkEntry(
 // Release a locked amount to an account whose root is sleReceiver. With
 // createAsset the receiver's holding is created if missing and its trust-line
 // limit is not applied, as for the submitter of an EscrowFinish.
-TER
+[[nodiscard]] TER
 unlockAmount(
     ApplyViewContext ctx,
     Rate rate,
@@ -102,7 +117,8 @@ directedOfferFeaturesEnabled(Rules const& rules)
 {
     return rules.enabled(featureTokenEscrow) && rules.enabled(featureMPTokensV1) &&
         rules.enabled(fixTokenEscrowV1) && rules.enabled(fixCleanup3_1_3) &&
-        rules.enabled(fixCleanup3_4_0) && rules.enabled(fixCleanup3_5_0);
+        rules.enabled(fixCleanup3_2_0) && rules.enabled(fixCleanup3_4_0) &&
+        rules.enabled(fixCleanup3_5_0);
 }
 
 bool
@@ -114,7 +130,9 @@ isValidDirectedOfferAmount(STAmount const& amount)
     if (amount.holds<Issue>() && !amount.native() && amount.get<Issue>().currency == badCurrency())
         return false;
 
-    if (amount.holds<MPTIssue>() && amount.mpt() > MPTAmount{kMaxMpTokenAmount})
+    // Compare the raw value: STAmount::mpt() converts to a signed type, where
+    // anything above the maximum has already wrapped negative.
+    if (amount.holds<MPTIssue>() && amount.mantissa() > kMaxMpTokenAmount)
         return false;
 
     return true;
@@ -175,8 +193,12 @@ directedOfferProduct(STAmount const& quantity, STAmount const& unitPrice, Asset 
         product *= 10;
         --exponent;
     }
-    if (exponent < STAmount::kMinOffset || exponent > STAmount::kMaxOffset)
+    if (exponent > STAmount::kMaxOffset)
         return std::nullopt;
+
+    // A product below the smallest IOU amount rounds up to it.
+    if (exponent < STAmount::kMinOffset)
+        return STAmount{paymentAsset, STAmount::kMinValue, STAmount::kMinOffset, false};
 
     return STAmount{paymentAsset, product.convert_to<std::uint64_t>(), exponent, false};
 }
@@ -260,11 +282,15 @@ checkDirectedOfferHolder(
     if (isXRP(asset) || asset.getIssuer() == account)
         return tesSUCCESS;
 
+    // Every caller has already checked canTrade, which refuses a missing
+    // issuance; this keeps the function safe to call on its own.
     if (asset.holds<MPTIssue>() &&
         !view.exists(keylet::mptokenIssuance(asset.get<MPTIssue>().getMptID())))
     {
+        // LCOV_EXCL_START
         JLOG(j.debug()) << "MPT issuance does not exist.";
         return tecOBJECT_NOT_FOUND;
+        // LCOV_EXCL_STOP
     }
 
     if (!holdingExists(view, account, asset))
@@ -449,7 +475,6 @@ deliverDirectedOffer(
     XRPAmount buyerXrp,
     STAmount const& quantity,
     bool buyerSubmits,
-    XRPAmount preFeeBalance,
     beast::Journal j)
 {
     AccountID const seller = offer->at(sfAccount);
@@ -477,8 +502,10 @@ deliverDirectedOffer(
     offer->at(sfAmount) = remaining;
     ctx.view.update(offer);
 
+    // A delivery never creates the seller's holding, so closing needs no
+    // balance to reserve one against.
     if (remaining == beast::kZero)
-        return closeDirectedOffer(ctx, offer, preFeeBalance, !buyerSubmits, j);
+        return closeDirectedOffer(ctx, offer, XRPAmount{}, false, j);
 
     // Keep the offer open while someone can still buy the smallest tier.
     auto const& tiers = offer->getFieldArray(sfPriceTiers);
@@ -486,16 +513,18 @@ deliverDirectedOffer(
         return tesSUCCESS;
 
     // Otherwise return the remainder and close the offer, unless the seller
-    // cannot receive it: then it waits in the offer for the seller's cancel,
-    // so the delivery never fails for a reason on the seller's side.
-    if (!isTesSuccess(checkDirectedOfferRefund(ctx.view, seller, remaining, !buyerSubmits)))
+    // cannot receive it into a holding it already has: then it waits in the
+    // offer for the seller's cancel. A delivery never re-creates the seller's
+    // holding, even when the seller submits it, so it cannot fail on the
+    // seller's authorization, missing trust line or reserve.
+    if (!isTesSuccess(checkDirectedOfferRefund(ctx.view, seller, remaining, false)))
     {
         JLOG(j.debug()) << "Remainder " << remaining.getFullText()
                         << " cannot be returned; leaving it in the offer.";
         return tesSUCCESS;
     }
 
-    return closeDirectedOffer(ctx, offer, preFeeBalance, !buyerSubmits, j);
+    return closeDirectedOffer(ctx, offer, XRPAmount{}, false, j);
 }
 
 TER
@@ -511,11 +540,15 @@ closeDirectedOffer(
 
     if (amount > beast::kZero)
     {
+        // Every caller checks this first, in preclaim or before deciding to
+        // close; it is repeated so no path can refund what it may not.
         if (auto const ter = checkDirectedOfferRefund(ctx.view, owner, amount, ownerSubmits);
             !isTesSuccess(ter))
         {
+            // LCOV_EXCL_START
             JLOG(j.debug()) << "Remainder cannot be returned to the offer's owner.";
             return ter;
+            // LCOV_EXCL_STOP
         }
     }
 
@@ -528,13 +561,13 @@ closeDirectedOffer(
         // LCOV_EXCL_STOP
     }
 
-    if (auto const ter = unlinkEntry(ctx.view, owner, offer->at(sfOwnerNode), offer, j);
+    if (auto const ter = unlinkEntry(ctx.view, owner, offer->at(sfOwnerNode), *offer, j);
         !isTesSuccess(ter))
         return ter;  // LCOV_EXCL_LINE
 
     if (auto const page = offer->at(~sfIssuerNode))
     {
-        if (auto const ter = unlinkEntry(ctx.view, amount.getIssuer(), *page, offer, j);
+        if (auto const ter = unlinkEntry(ctx.view, amount.getIssuer(), *page, *offer, j);
             !isTesSuccess(ter))
             return ter;  // LCOV_EXCL_LINE
     }
@@ -575,11 +608,15 @@ closeDirectedOfferCounter(
 
     if (refund)
     {
+        // DirectedOfferCancel checks this first and detaches the bid instead;
+        // it is repeated so no path can refund what it may not.
         if (auto const ter = checkDirectedOfferRefund(ctx.view, owner, amount, receiverSubmits);
             !isTesSuccess(ter))
         {
+            // LCOV_EXCL_START
             JLOG(j.debug()) << "Payment cannot be returned to the bid's owner.";
             return ter;
+            // LCOV_EXCL_STOP
         }
     }
 
@@ -592,20 +629,20 @@ closeDirectedOfferCounter(
         // LCOV_EXCL_STOP
     }
 
-    if (auto const ter = unlinkEntry(ctx.view, owner, counter->at(sfOwnerNode), counter, j);
+    if (auto const ter = unlinkEntry(ctx.view, owner, counter->at(sfOwnerNode), *counter, j);
         !isTesSuccess(ter))
         return ter;  // LCOV_EXCL_LINE
 
     if (auto const page = counter->at(~sfDestinationNode))
     {
-        if (auto const ter = unlinkEntry(ctx.view, destination, *page, counter, j);
+        if (auto const ter = unlinkEntry(ctx.view, destination, *page, *counter, j);
             !isTesSuccess(ter))
             return ter;  // LCOV_EXCL_LINE
     }
 
     if (auto const page = counter->at(~sfIssuerNode))
     {
-        if (auto const ter = unlinkEntry(ctx.view, amount.getIssuer(), *page, counter, j);
+        if (auto const ter = unlinkEntry(ctx.view, amount.getIssuer(), *page, *counter, j);
             !isTesSuccess(ter))
             return ter;  // LCOV_EXCL_LINE
     }
@@ -650,11 +687,15 @@ closeDirectedOfferCounter(
 TER
 detachDirectedOfferCounter(ApplyView& view, SLE::Ref counter, beast::Journal j)
 {
+    // DirectedOfferCancel's preclaim refuses a second detach with the refund's
+    // own result; this keeps the function safe to call on its own.
     auto const page = counter->at(~sfDestinationNode);
     if (!page)
     {
+        // LCOV_EXCL_START
         JLOG(j.debug()) << "Bid is already detached from the seller.";
         return tecNO_PERMISSION;
+        // LCOV_EXCL_STOP
     }
 
     AccountID const destination = counter->at(sfDestination);
@@ -665,12 +706,13 @@ detachDirectedOfferCounter(ApplyView& view, SLE::Ref counter, beast::Journal j)
         // the issuer accounts for the lock: the link stays, as the issuer's.
         counter->at(sfIssuerNode) = *page;
     }
-    else if (auto const ter = unlinkEntry(view, destination, *page, counter, j); !isTesSuccess(ter))
+    else if (
+        auto const ter = unlinkEntry(view, destination, *page, *counter, j); !isTesSuccess(ter))
     {
         return ter;  // LCOV_EXCL_LINE
     }
 
-    counter->makeFieldAbsent(sfDestinationNode);
+    counter->at(~sfDestinationNode) = std::nullopt;
     view.update(counter);
     return tesSUCCESS;
 }

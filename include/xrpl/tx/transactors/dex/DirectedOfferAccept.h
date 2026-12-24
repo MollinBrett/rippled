@@ -8,14 +8,16 @@
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/ApplyContext.h>
 #include <xrpl/tx/Transactor.h>
+#include <xrpl/tx/invariants/DirectedOfferInvariant.h>
 
 namespace xrpl {
 
 class DirectedOfferAccept : public Transactor
 {
 private:
-    [[nodiscard]] TER
-    takeCounter(UInt256 const& counterID);
+    // The DirectedOffer and DirectedOfferCounter entries this transaction
+    // touched, collected for finalizeInvariants.
+    DirectedOfferChanges invariantChanges_;
 
 public:
     static constexpr auto kConsequencesFactory = ConsequencesFactoryType::Custom;
@@ -49,6 +51,10 @@ public:
         XRPAmount fee,
         ReadView const& view,
         beast::Journal const& j) override;
+
+private:
+    [[nodiscard]] TER
+    takeCounter(UInt256 const& counterID);
 };
 
 }  // namespace xrpl

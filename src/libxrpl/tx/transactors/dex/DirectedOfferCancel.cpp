@@ -12,10 +12,13 @@
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Indexes.h>
 #include <xrpl/protocol/SField.h>
+#include <xrpl/protocol/STLedgerEntry.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/Transactor.h>
+
+#include <utility>
 
 namespace xrpl {
 
@@ -166,20 +169,106 @@ DirectedOfferCancel::doApply()
 }
 
 void
-DirectedOfferCancel::visitInvariantEntry(bool, SLE::ConstRef, SLE::ConstRef)
+DirectedOfferCancel::visitInvariantEntry(bool isDelete, SLE::ConstRef before, SLE::ConstRef after)
 {
-    // No transaction-specific invariants yet (future work).
+    invariantChanges_.visit(isDelete, before, after);
 }
 
 bool
 DirectedOfferCancel::finalizeInvariants(
-    STTx const&,
-    TER,
+    STTx const& tx,
+    TER result,
     XRPAmount,
     ReadView const&,
-    beast::Journal const&)
+    beast::Journal const& j)
 {
-    // No transaction-specific invariants yet (future work).
+    // Taken out of the member, so that a second pass over this transactor
+    // starts from what that pass visits.
+    auto const changes = std::exchange(invariantChanges_, {});
+
+    // A transaction that failed leaves both entry types alone.
+    if (!isTesSuccess(result))
+    {
+        if (!changes.empty())
+        {
+            JLOG(j.fatal()) << "Invariant failed: a failed DirectedOfferCancel changed a "
+                               "DirectedOffer or DirectedOfferCounter";
+            return false;
+        }
+        return true;
+    }
+
+    auto const offerID = tx[~sfDirectedOfferID];
+    auto const counterID = tx[~sfDirectedOfferCounterID];
+    if (static_cast<bool>(offerID) == static_cast<bool>(counterID))
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel does not name exactly one of a "
+                           "DirectedOffer and a DirectedOfferCounter";
+        return false;
+    }
+
+    if (offerID)
+    {
+        // Exactly the named offer is deleted, and no bid changes: an offer's
+        // bids outlive it.
+        if (!changes.counters().empty())
+        {
+            JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel of a DirectedOffer changed "
+                               "a DirectedOfferCounter";
+            return false;
+        }
+
+        if (changes.offers().size() != 1)
+        {
+            JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel changed "
+                            << changes.offers().size() << " DirectedOffer entries";
+            return false;
+        }
+
+        auto const& [key, change] = *changes.offers().begin();
+        if (key != *offerID || !change.isDelete)
+        {
+            JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel did not delete the "
+                               "DirectedOffer the transaction names";
+            return false;
+        }
+
+        return true;
+    }
+
+    // Exactly the named bid is deleted, or detached from the seller when its
+    // payment cannot be returned. No offer changes.
+    if (!changes.offers().empty())
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel of a DirectedOfferCounter "
+                           "changed a DirectedOffer";
+        return false;
+    }
+
+    if (changes.counters().size() != 1)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel changed "
+                        << changes.counters().size() << " DirectedOfferCounter entries";
+        return false;
+    }
+
+    auto const& [key, change] = *changes.counters().begin();
+    if (key != *counterID || !change.before)
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel did not delete or detach the "
+                           "DirectedOfferCounter the transaction names";
+        return false;
+    }
+
+    if (!change.isDelete &&
+        (!change.before->isFieldPresent(sfDestinationNode) ||
+         change.after->isFieldPresent(sfDestinationNode)))
+    {
+        JLOG(j.fatal()) << "Invariant failed: DirectedOfferCancel kept a DirectedOfferCounter "
+                           "without detaching it";
+        return false;
+    }
+
     return true;
 }
 

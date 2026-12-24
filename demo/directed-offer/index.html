@@ -336,7 +336,7 @@ async function setup() {
     }
     await submit("issuer", { TransactionType: "AccountSet", SetFlag: 8 }, "Enable USD transfers between holders");
     await submit("issuer", { TransactionType: "AccountSet", SetFlag: 17 }, "Allow USD to be locked for settlement");
-    const res = await submit("issuer", { TransactionType: "MPTokenIssuanceCreate", Flags: 0x08 | 0x20, AssetScale: 0,
+    const res = await submit("issuer", { TransactionType: "MPTokenIssuanceCreate", Flags: 0x08 | 0x10 | 0x20, AssetScale: 0,
                                          MPTokenMetadata: "41434D453331" }, `Issue ${BOND_NAME} as a token, $1,000 face each`);
     state.issuance = (await rpc("ledger_entry", { index: await created(res, "MPTokenIssuance") })).node.mpt_issuance_id;
     for (const role of ["seller", ...BUYERS]) {
