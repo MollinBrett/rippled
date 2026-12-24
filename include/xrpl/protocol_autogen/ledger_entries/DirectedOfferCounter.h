@@ -171,14 +171,27 @@ public:
     }
 
     /**
-     * @brief Get sfDestinationNode (SoeRequired)
-     * @return The field value.
+     * @brief Get sfDestinationNode (SoeOptional)
+     * @return The field value, or std::nullopt if not present.
      */
     [[nodiscard]]
-    SF_UINT64::type::value_type
+    protocol_autogen::Optional<SF_UINT64::type::value_type>
     getDestinationNode() const
     {
-        return this->sle_->at(sfDestinationNode);
+        if (hasDestinationNode())
+            return this->sle_->at(sfDestinationNode);
+        return std::nullopt;
+    }
+
+    /**
+     * @brief Check if sfDestinationNode is present.
+     * @return True if the field is present, false otherwise.
+     */
+    [[nodiscard]]
+    bool
+    hasDestinationNode() const
+    {
+        return this->sle_->isFieldPresent(sfDestinationNode);
     }
 
     /**
@@ -247,11 +260,10 @@ public:
      * @param quantity The sfQuantity field value.
      * @param amount The sfAmount field value.
      * @param ownerNode The sfOwnerNode field value.
-     * @param destinationNode The sfDestinationNode field value.
      * @param previousTxnID The sfPreviousTxnID field value.
      * @param previousTxnLgrSeq The sfPreviousTxnLgrSeq field value.
      */
-    DirectedOfferCounterBuilder(std::decay_t<typename SF_ACCOUNT::type::value_type> const& account,std::decay_t<typename SF_ACCOUNT::type::value_type> const& destination,std::decay_t<typename SF_UINT32::type::value_type> const& sequence,std::decay_t<typename SF_UINT256::type::value_type> const& directedOfferID,std::decay_t<typename SF_AMOUNT::type::value_type> const& quantity,std::decay_t<typename SF_AMOUNT::type::value_type> const& amount,std::decay_t<typename SF_UINT64::type::value_type> const& ownerNode,std::decay_t<typename SF_UINT64::type::value_type> const& destinationNode,std::decay_t<typename SF_UINT256::type::value_type> const& previousTxnID,std::decay_t<typename SF_UINT32::type::value_type> const& previousTxnLgrSeq)
+    DirectedOfferCounterBuilder(std::decay_t<typename SF_ACCOUNT::type::value_type> const& account,std::decay_t<typename SF_ACCOUNT::type::value_type> const& destination,std::decay_t<typename SF_UINT32::type::value_type> const& sequence,std::decay_t<typename SF_UINT256::type::value_type> const& directedOfferID,std::decay_t<typename SF_AMOUNT::type::value_type> const& quantity,std::decay_t<typename SF_AMOUNT::type::value_type> const& amount,std::decay_t<typename SF_UINT64::type::value_type> const& ownerNode,std::decay_t<typename SF_UINT256::type::value_type> const& previousTxnID,std::decay_t<typename SF_UINT32::type::value_type> const& previousTxnLgrSeq)
         : LedgerEntryBuilderBase<DirectedOfferCounterBuilder>(ltDIRECTED_OFFER_COUNTER)
     {
         setAccount(account);
@@ -261,7 +273,6 @@ public:
         setQuantity(quantity);
         setAmount(amount);
         setOwnerNode(ownerNode);
-        setDestinationNode(destinationNode);
         setPreviousTxnID(previousTxnID);
         setPreviousTxnLgrSeq(previousTxnLgrSeq);
     }
@@ -384,7 +395,7 @@ public:
     }
 
     /**
-     * @brief Set sfDestinationNode (SoeRequired)
+     * @brief Set sfDestinationNode (SoeOptional)
      * @return Reference to this builder for method chaining.
      */
     DirectedOfferCounterBuilder&

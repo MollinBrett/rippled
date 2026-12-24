@@ -42,13 +42,13 @@ TEST(DirectedOfferCounterTests, BuilderSettersRoundTrip)
         quantityValue,
         amountValue,
         ownerNodeValue,
-        destinationNodeValue,
         previousTxnIDValue,
         previousTxnLgrSeqValue
     };
 
     builder.setExpiration(expirationValue);
     builder.setTransferRate(transferRateValue);
+    builder.setDestinationNode(destinationNodeValue);
     builder.setIssuerNode(issuerNodeValue);
 
     builder.setLedgerIndex(index);
@@ -103,12 +103,6 @@ TEST(DirectedOfferCounterTests, BuilderSettersRoundTrip)
     }
 
     {
-        auto const& expected = destinationNodeValue;
-        auto const actual = entry.getDestinationNode();
-        expectEqualField(expected, actual, "sfDestinationNode");
-    }
-
-    {
         auto const& expected = previousTxnIDValue;
         auto const actual = entry.getPreviousTxnID();
         expectEqualField(expected, actual, "sfPreviousTxnID");
@@ -134,6 +128,14 @@ TEST(DirectedOfferCounterTests, BuilderSettersRoundTrip)
         ASSERT_TRUE(actualOpt.has_value());
         expectEqualField(expected, *actualOpt, "sfTransferRate");
         EXPECT_TRUE(entry.hasTransferRate());
+    }
+
+    {
+        auto const& expected = destinationNodeValue;
+        auto const actualOpt = entry.getDestinationNode();
+        ASSERT_TRUE(actualOpt.has_value());
+        expectEqualField(expected, *actualOpt, "sfDestinationNode");
+        EXPECT_TRUE(entry.hasDestinationNode());
     }
 
     {
@@ -267,16 +269,6 @@ TEST(DirectedOfferCounterTests, BuilderFromSleRoundTrip)
     }
 
     {
-        auto const& expected = destinationNodeValue;
-
-        auto const fromSle = entryFromSle.getDestinationNode();
-        auto const fromBuilder = entryFromBuilder.getDestinationNode();
-
-        expectEqualField(expected, fromSle, "sfDestinationNode");
-        expectEqualField(expected, fromBuilder, "sfDestinationNode");
-    }
-
-    {
         auto const& expected = previousTxnIDValue;
 
         auto const fromSle = entryFromSle.getPreviousTxnID();
@@ -320,6 +312,19 @@ TEST(DirectedOfferCounterTests, BuilderFromSleRoundTrip)
 
         expectEqualField(expected, *fromSleOpt, "sfTransferRate");
         expectEqualField(expected, *fromBuilderOpt, "sfTransferRate");
+    }
+
+    {
+        auto const& expected = destinationNodeValue;
+
+        auto const fromSleOpt = entryFromSle.getDestinationNode();
+        auto const fromBuilderOpt = entryFromBuilder.getDestinationNode();
+
+        ASSERT_TRUE(fromSleOpt.has_value());
+        ASSERT_TRUE(fromBuilderOpt.has_value());
+
+        expectEqualField(expected, *fromSleOpt, "sfDestinationNode");
+        expectEqualField(expected, *fromBuilderOpt, "sfDestinationNode");
     }
 
     {
@@ -387,7 +392,6 @@ TEST(DirectedOfferCounterTests, OptionalFieldsReturnNullopt)
     auto const quantityValue = canonical_AMOUNT();
     auto const amountValue = canonical_AMOUNT();
     auto const ownerNodeValue = canonical_UINT64();
-    auto const destinationNodeValue = canonical_UINT64();
     auto const previousTxnIDValue = canonical_UINT256();
     auto const previousTxnLgrSeqValue = canonical_UINT32();
 
@@ -399,7 +403,6 @@ TEST(DirectedOfferCounterTests, OptionalFieldsReturnNullopt)
         quantityValue,
         amountValue,
         ownerNodeValue,
-        destinationNodeValue,
         previousTxnIDValue,
         previousTxnLgrSeqValue
     };
@@ -411,6 +414,8 @@ TEST(DirectedOfferCounterTests, OptionalFieldsReturnNullopt)
     EXPECT_FALSE(entry.getExpiration().has_value());
     EXPECT_FALSE(entry.hasTransferRate());
     EXPECT_FALSE(entry.getTransferRate().has_value());
+    EXPECT_FALSE(entry.hasDestinationNode());
+    EXPECT_FALSE(entry.getDestinationNode().has_value());
     EXPECT_FALSE(entry.hasIssuerNode());
     EXPECT_FALSE(entry.getIssuerNode().has_value());
 }

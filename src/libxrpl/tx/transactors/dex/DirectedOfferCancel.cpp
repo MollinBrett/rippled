@@ -64,12 +64,24 @@ DirectedOfferCancel::preclaim(PreclaimContext const& ctx)
 
         // The buyer withdraws and the seller declines at any time; anyone
         // clears a bid that has expired or whose offer is gone.
-        if (account != counter->at(sfAccount) && account != counter->at(sfDestination) &&
+        AccountID const owner = counter->at(sfAccount);
+        if (account != owner && account != counter->at(sfDestination) &&
             !hasExpired(ctx.view, counter->at(~sfExpiration)) &&
             ctx.view.exists(keylet::directedOffer(counter->at(sfDirectedOfferID))))
         {
             JLOG(ctx.j.debug()) << "Only the buyer or the seller may cancel a live bid.";
             return tecNO_PERMISSION;
+        }
+
+        // The owner must be able to take the payment back. When someone else
+        // cancels and it cannot be returned, doApply detaches the bid from the
+        // seller instead, unless that has already been done.
+        if (auto const ter =
+                checkDirectedOfferRefund(ctx.view, owner, counter->at(sfAmount), account == owner);
+            !isTesSuccess(ter) && (account == owner || !counter->isFieldPresent(sfDestinationNode)))
+        {
+            JLOG(ctx.j.debug()) << "Payment cannot be returned to the bid's owner.";
+            return ter;
         }
 
         return tesSUCCESS;
@@ -83,11 +95,23 @@ DirectedOfferCancel::preclaim(PreclaimContext const& ctx)
     }
 
     // Before it expires only the seller may cancel; afterwards anyone may,
-    // so an expired offer never strands the seller's asset.
-    if (account != offer->at(sfAccount) && !hasExpired(ctx.view, offer->at(~sfExpiration)))
+    // so an expired offer does not strand the seller's asset.
+    AccountID const owner = offer->at(sfAccount);
+    if (account != owner && !hasExpired(ctx.view, offer->at(~sfExpiration)))
     {
         JLOG(ctx.j.debug()) << "Only the seller may cancel an offer that has not expired.";
         return tecNO_PERMISSION;
+    }
+
+    // As EscrowCancel requires, the owner must still be authorized to hold
+    // what comes back; and only the owner's own cancel can re-create a
+    // holding that is gone.
+    if (auto const ter =
+            checkDirectedOfferRefund(ctx.view, owner, offer->at(sfAmount), account == owner);
+        !isTesSuccess(ter))
+    {
+        JLOG(ctx.j.debug()) << "Remainder cannot be returned to the offer's owner.";
+        return ter;
     }
 
     return tesSUCCESS;
@@ -107,13 +131,23 @@ DirectedOfferCancel::doApply()
             // LCOV_EXCL_STOP
         }
 
-        AccountID const buyer = counter->at(sfAccount);
+        AccountID const owner = counter->at(sfAccount);
+        bool const ownerSubmits = owner == accountID_;
+        if (!ownerSubmits &&
+            !isTesSuccess(
+                checkDirectedOfferRefund(view(), owner, counter->at(sfAmount), ownerSubmits)))
+        {
+            // The payment cannot be returned without the owner. Take the bid
+            // out of the seller's directory and leave it for the owner.
+            return detachDirectedOfferCounter(view(), counter.mutableRawSle(), j_);
+        }
+
         return closeDirectedOfferCounter(
             ctx_.getApplyViewContext(),
             counter.mutableRawSle(),
-            buyer,
+            owner,
             preFeeBalance_,
-            buyer == accountID_,
+            ownerSubmits,
             j_);
     }
 
@@ -126,9 +160,9 @@ DirectedOfferCancel::doApply()
         // LCOV_EXCL_STOP
     }
 
-    bool const createAsset = offer->at(sfAccount) == accountID_;
+    bool const ownerSubmits = offer->at(sfAccount) == accountID_;
     return closeDirectedOffer(
-        ctx_.getApplyViewContext(), offer.mutableRawSle(), preFeeBalance_, createAsset, j_);
+        ctx_.getApplyViewContext(), offer.mutableRawSle(), preFeeBalance_, ownerSubmits, j_);
 }
 
 void

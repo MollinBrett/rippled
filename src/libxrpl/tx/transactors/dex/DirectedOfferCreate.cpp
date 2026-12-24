@@ -11,6 +11,7 @@
 #include <xrpl/ledger/helpers/DirectedOfferHelpers.h>
 #include <xrpl/ledger/helpers/DirectoryHelpers.h>
 #include <xrpl/ledger/helpers/EscrowHelpers.h>
+#include <xrpl/ledger/helpers/MPTokenHelpers.h>
 #include <xrpl/ledger/helpers/SponsorHelpers.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/AccountID.h>
@@ -48,27 +49,6 @@ namespace xrpl {
 
 //------------------------------------------------------------------------------
 
-namespace {
-
-// A positive amount that can be locked or paid: a real currency, and an MPT
-// amount within the protocol maximum.
-bool
-isValidOfferAmount(STAmount const& amount)
-{
-    if (amount <= beast::kZero)
-        return false;
-
-    if (amount.holds<Issue>() && !amount.native() && amount.get<Issue>().currency == badCurrency())
-        return false;
-
-    if (amount.holds<MPTIssue>() && amount.mpt() > MPTAmount{kMaxMpTokenAmount})
-        return false;
-
-    return true;
-}
-
-}  // namespace
-
 TxConsequences
 DirectedOfferCreate::makeTxConsequences(PreflightContext const& ctx)
 {
@@ -86,7 +66,7 @@ NotTEC
 DirectedOfferCreate::preflight(PreflightContext const& ctx)
 {
     STAmount const amount = ctx.tx[sfAmount];
-    if (!isValidOfferAmount(amount))
+    if (!isValidDirectedOfferAmount(amount))
     {
         JLOG(ctx.j.debug()) << "Malformed transaction: bad amount " << amount.getFullText();
         return temBAD_AMOUNT;
@@ -125,7 +105,7 @@ DirectedOfferCreate::preflight(PreflightContext const& ctx)
         STAmount const minQuantity = tier[sfMinQuantity];
         STAmount const unitPrice = tier[sfUnitPrice];
 
-        if (minQuantity.asset() != amount.asset() || !isValidOfferAmount(minQuantity) ||
+        if (minQuantity.asset() != amount.asset() || !isValidDirectedOfferAmount(minQuantity) ||
             minQuantity > amount)
         {
             JLOG(ctx.j.debug()) << "Malformed transaction: bad tier quantity "
@@ -133,7 +113,7 @@ DirectedOfferCreate::preflight(PreflightContext const& ctx)
             return temBAD_AMOUNT;
         }
 
-        if (unitPrice.asset() != paymentAsset || !isValidOfferAmount(unitPrice))
+        if (unitPrice.asset() != paymentAsset || !isValidDirectedOfferAmount(unitPrice))
         {
             JLOG(ctx.j.debug()) << "Malformed transaction: bad tier price "
                                 << unitPrice.getFullText();
@@ -146,6 +126,16 @@ DirectedOfferCreate::preflight(PreflightContext const& ctx)
             return temMALFORMED;
         }
         previousMin = minQuantity;
+
+        // Every quantity the offer allows must have a representable price.
+        // The price grows with the quantity, so the two ends cover the range.
+        if (!directedOfferProduct(minQuantity, unitPrice, paymentAsset) ||
+            !directedOfferProduct(amount, unitPrice, paymentAsset))
+        {
+            JLOG(ctx.j.debug()) << "Malformed transaction: tier price " << unitPrice.getFullText()
+                                << " cannot be represented.";
+            return temBAD_AMOUNT;
+        }
     }
 
     auto const domainID = ctx.tx[~sfDomainID];
@@ -178,6 +168,12 @@ DirectedOfferCreate::preflight(PreflightContext const& ctx)
             }
 
             AccountID const account = counterparty[sfAccount];
+            if (account == beast::kZero)
+            {
+                JLOG(ctx.j.debug()) << "Malformed transaction: counterparty is the zero account.";
+                return temINVALID_ACCOUNT_ID;
+            }
+
             if (account == ctx.tx[sfAccount] || !seen.insert(account).second)
             {
                 JLOG(ctx.j.debug())
@@ -228,38 +224,20 @@ DirectedOfferCreate::preclaim(PreclaimContext const& ctx)
             return ter;
     }
 
+    // A DirectedOffer exchanges one asset for another, so an MPT on either leg
+    // must be tradable.
+    if (auto const ter = canTrade(ctx.view, amount.asset()); !isTesSuccess(ter))
+        return ter;
+    if (auto const ter = canTrade(ctx.view, paymentAsset); !isTesSuccess(ter))
+        return ter;
+
     // The seller must be able to receive the payment asset.
-    if (!isXRP(paymentAsset) && paymentAsset.getIssuer() != account)
-    {
-        if (paymentAsset.holds<Issue>())
-        {
-            auto const& issue = paymentAsset.get<Issue>();
-            if (!ctx.view.exists(keylet::trustLine(account, issue.account, issue.currency)))
-            {
-                JLOG(ctx.j.debug()) << "Seller has no trust line for the payment asset.";
-                return tecNO_LINE;
-            }
-        }
-        else
-        {
-            auto const& mptIssue = paymentAsset.get<MPTIssue>();
-            if (!ctx.view.exists(keylet::mptokenIssuance(mptIssue.getMptID())) ||
-                !ctx.view.exists(keylet::mptoken(mptIssue.getMptID(), account)))
-            {
-                JLOG(ctx.j.debug()) << "Seller cannot hold the payment MPT.";
-                return tecOBJECT_NOT_FOUND;
-            }
-        }
-
-        if (auto const ter = requireAuth(ctx.view, paymentAsset, account); !isTesSuccess(ter))
-            return ter;
-
-        if (auto const ter = checkFrozen(ctx.view, account, paymentAsset); !isTesSuccess(ter))
-            return ter;
-    }
+    if (auto const ter = checkDirectedOfferHolder(ctx.view, account, paymentAsset, ctx.j);
+        !isTesSuccess(ter))
+        return ter;
 
     if (auto const domainID = ctx.tx[~sfDomainID];
-        domainID && !ctx.view.exists(keylet::permissionedDomain(*domainID)))
+        domainID && !ctx.view.read(keylet::permissionedDomain(*domainID)))
     {
         JLOG(ctx.j.debug()) << "Permissioned domain does not exist.";
         return tecOBJECT_NOT_FOUND;
@@ -269,10 +247,27 @@ DirectedOfferCreate::preclaim(PreclaimContext const& ctx)
     {
         for (auto const& counterparty : ctx.tx.getFieldArray(sfCounterparties))
         {
-            if (!ctx.view.exists(keylet::account(counterparty[sfAccount])))
+            AccountID const buyer = counterparty[sfAccount];
+            if (!ctx.view.exists(keylet::account(buyer)))
             {
                 JLOG(ctx.j.debug()) << "Counterparty account does not exist.";
                 return tecNO_TARGET;
+            }
+
+            // Refuse an offer no named buyer could settle: each leg must be
+            // transferable between the seller and the buyer, as every accept
+            // checks again.
+            if (!isXRP(amount))
+            {
+                if (auto const ter = canTransfer(ctx.view, amount.asset(), account, buyer);
+                    !isTesSuccess(ter))
+                    return ter;
+            }
+            if (!isXRP(paymentAsset))
+            {
+                if (auto const ter = canTransfer(ctx.view, paymentAsset, buyer, account);
+                    !isTesSuccess(ter))
+                    return ter;
             }
         }
     }
@@ -293,27 +288,9 @@ DirectedOfferCreate::doApply()
     }
 
     STAmount const amount = ctx_.tx[sfAmount];
-    auto const balance = sle->at(sfBalance).value().xrp();
-
-    // Whoever pays for the new owner increment, the seller or a reserve
-    // sponsor, must be able to cover it.
-    if (auto const ter =
-            checkReserve(ctx_.getApplyViewContext(), sle, balance, {.ownerCountDelta = 1}, j_);
+    if (auto const ter = checkDirectedOfferLockReserve(ctx_.getApplyViewContext(), sle, amount, j_);
         !isTesSuccess(ter))
         return ter;
-
-    // Locking XRP must leave the seller above its own reserve, which a
-    // sponsor never covers.
-    if (isXRP(amount))
-    {
-        auto const sellerReserve = accountReserve(
-            view(), sle, j_, {.ownerCountDelta = getTxReserveSponsorID(ctx_.tx) ? 0 : 1});
-        if (balance - amount.xrp() < sellerReserve)
-        {
-            JLOG(j_.debug()) << "Locking the XRP would leave the seller below its reserve.";
-            return tecUNFUNDED;
-        }
-    }
 
     DirectedOfferEntryW offer(accountID_, ctx_.tx.getSeqProxy(), view(), j_);
     Keylet const offerKeylet = offer.keylet();
@@ -328,14 +305,6 @@ DirectedOfferCreate::doApply()
         offer->setFieldArray(sfCounterparties, ctx_.tx.getFieldArray(sfCounterparties));
     offer->at(~sfDomainID) = ctx_.tx[~sfDomainID];
     offer->at(~sfExpiration) = ctx_.tx[~sfExpiration];
-
-    if (!isXRP(amount))
-    {
-        auto const xferRate = transferRate(view(), amount);
-        if (xferRate != kParityRate)
-            offer->at(sfTransferRate) = xferRate.value;
-    }
-
     offer.insert();
 
     {
@@ -346,33 +315,10 @@ DirectedOfferCreate::doApply()
         offer->at(sfOwnerNode) = *page;
     }
 
-    // As with token escrow, a locked IOU is linked from the issuer's directory
-    // so the issuer can account for it. A locked MPT is tracked on the
-    // issuance itself.
-    AccountID const issuer = amount.getIssuer();
-    if (!isXRP(amount) && amount.holds<Issue>())
-    {
-        auto const page =
-            view().dirInsert(keylet::ownerDir(issuer), offerKeylet, describeOwnerDir(issuer));
-        if (!page)
-            return tecDIR_FULL;  // LCOV_EXCL_LINE
-        offer->at(sfIssuerNode) = *page;
-    }
-
-    if (isXRP(amount))
-    {
-        sle->at(sfBalance) -= amount;
-    }
-    else if (
-        auto const ter = std::visit(
-            [&]<class T>(T const&) {
-                return escrowLockApplyHelper<T>(view(), issuer, accountID_, amount, j_);
-            },
-            amount.asset().value());
+    if (auto const ter =
+            lockDirectedOfferAmount(view(), sle, offer.mutableRawSle(), amount, accountID_, j_);
         !isTesSuccess(ter))
-    {
         return ter;  // LCOV_EXCL_LINE
-    }
 
     increaseOwnerCount(ctx_.getApplyViewContext(), sle, 1, j_);
     addSponsorToLedgerEntry(ctx_.getApplyViewContext(), offer.mutableRawSle());

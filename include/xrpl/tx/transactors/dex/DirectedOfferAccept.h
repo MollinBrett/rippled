@@ -18,11 +18,14 @@ private:
     takeCounter(UInt256 const& counterID);
 
 public:
-    static constexpr auto kConsequencesFactory = ConsequencesFactoryType::Normal;
+    static constexpr auto kConsequencesFactory = ConsequencesFactoryType::Custom;
 
     explicit DirectedOfferAccept(ApplyContext& ctx) : Transactor(ctx)
     {
     }
+
+    static TxConsequences
+    makeTxConsequences(PreflightContext const& ctx);
 
     static bool
     checkExtraFeatures(PreflightContext const& ctx);

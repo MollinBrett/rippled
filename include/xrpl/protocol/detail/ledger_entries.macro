@@ -665,7 +665,7 @@ LEDGER_ENTRY(ltDIRECTED_OFFER_COUNTER, 0x00a1, DirectedOfferCounter, directed_of
     {sfExpiration,           SoeOptional},
     {sfTransferRate,         SoeOptional},
     {sfOwnerNode,            SoeRequired},
-    {sfDestinationNode,      SoeRequired},
+    {sfDestinationNode,      SoeOptional},
     {sfIssuerNode,           SoeOptional},
     {sfPreviousTxnID,        SoeRequired},
     {sfPreviousTxnLgrSeq,    SoeRequired},

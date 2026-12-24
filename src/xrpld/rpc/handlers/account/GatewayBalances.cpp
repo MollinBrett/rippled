@@ -151,7 +151,15 @@ doGatewayBalances(rpc::JsonContext& context)
     // Traverse the cold wallet's trust lines
     {
         forEachItem(*ledger, accountID, [&](SLE::ConstRef sle) {
-            if (sle->getType() == ltESCROW)
+            // A DirectedOffer and a DirectedOfferCounter hold issued tokens
+            // locked out of their owner's trust line, as an escrow does. They
+            // are also listed under their owner and the seller, so only those
+            // locking this account's own tokens count.
+            bool const directedOfferLock = (sle->getType() == ltDIRECTED_OFFER ||
+                                            sle->getType() == ltDIRECTED_OFFER_COUNTER) &&
+                sle->getFieldAmount(sfAmount).holds<Issue>() &&
+                sle->getFieldAmount(sfAmount).getIssuer() == accountID;
+            if (sle->getType() == ltESCROW || directedOfferLock)
             {
                 auto const& escrow = sle->getFieldAmount(sfAmount);
                 // Gateway Balance should not include MPTs

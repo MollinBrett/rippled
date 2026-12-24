@@ -29,6 +29,8 @@
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/Transactor.h>
 
+#include <cstdint>
+#include <optional>
 #include <variant>
 
 namespace xrpl {
@@ -45,18 +47,6 @@ namespace xrpl {
 */
 
 //------------------------------------------------------------------------------
-
-namespace {
-
-// A positive amount within the protocol maximum for an MPT.
-bool
-isPositiveBidAmount(STAmount const& amount)
-{
-    return amount > beast::kZero &&
-        !(amount.holds<MPTIssue>() && amount.mpt() > MPTAmount{kMaxMpTokenAmount});
-}
-
-}  // namespace
 
 TxConsequences
 DirectedOfferCounterCreate::makeTxConsequences(PreflightContext const& ctx)
@@ -82,7 +72,9 @@ DirectedOfferCounterCreate::preflight(PreflightContext const& ctx)
 
     STAmount const quantity = ctx.tx[sfQuantity];
     STAmount const amount = ctx.tx[sfAmount];
-    if (!isPositiveBidAmount(quantity) || !isPositiveBidAmount(amount))
+    // The payment asset always differs from the sold asset.
+    if (!isValidDirectedOfferAmount(quantity) || !isValidDirectedOfferAmount(amount) ||
+        quantity.asset() == amount.asset())
     {
         JLOG(ctx.j.debug()) << "Malformed transaction: bad quantity " << quantity.getFullText()
                             << " or amount " << amount.getFullText();
@@ -154,9 +146,22 @@ DirectedOfferCounterCreate::preclaim(PreclaimContext const& ctx)
             return ter;
     }
 
-    // Taking the bid cannot create the buyer's holding, since the seller
-    // submits it; the buyer must be able to receive the sold asset now.
-    return checkDirectedOfferDelivery(ctx.view, seller, buyer, quantity);
+    // Refuse a bid the seller could not take: both locked legs must be
+    // releasable now, exactly as the take checks again. The seller's
+    // transaction cannot create the buyer's holding, so the buyer must
+    // already hold the sold asset; the seller's own holding may be created.
+    if (auto const ter = checkDirectedOfferRelease(
+            ctx.view, seller, buyer, quantity, offer->at(~sfTransferRate), false, ctx.j);
+        !isTesSuccess(ter))
+        return ter;
+
+    std::optional<std::uint32_t> rate;
+    if (!isXRP(amount))
+    {
+        if (auto const current = transferRate(ctx.view, amount); current != kParityRate)
+            rate = current.value;
+    }
+    return checkDirectedOfferRelease(ctx.view, buyer, seller, amount, rate, true, ctx.j);
 }
 
 TER
@@ -182,27 +187,9 @@ DirectedOfferCounterCreate::doApply()
 
     AccountID const seller = offer->at(sfAccount);
     STAmount const amount = ctx_.tx[sfAmount];
-    auto const balance = sle->at(sfBalance).value().xrp();
-
-    // Whoever pays for the new owner increment, the buyer or a reserve
-    // sponsor, must be able to cover it.
-    if (auto const ter =
-            checkReserve(ctx_.getApplyViewContext(), sle, balance, {.ownerCountDelta = 1}, j_);
+    if (auto const ter = checkDirectedOfferLockReserve(ctx_.getApplyViewContext(), sle, amount, j_);
         !isTesSuccess(ter))
         return ter;
-
-    // Locking XRP must leave the buyer above its own reserve, which a sponsor
-    // never covers.
-    if (isXRP(amount))
-    {
-        auto const buyerReserve = accountReserve(
-            view(), sle, j_, {.ownerCountDelta = getTxReserveSponsorID(ctx_.tx) ? 0 : 1});
-        if (balance - amount.xrp() < buyerReserve)
-        {
-            JLOG(j_.debug()) << "Locking the XRP would leave the buyer below its reserve.";
-            return tecUNFUNDED;
-        }
-    }
 
     DirectedOfferCounterEntryW counter(accountID_, ctx_.tx.getSeqProxy(), view(), j_);
     Keylet const counterKeylet = counter.keylet();
@@ -214,14 +201,6 @@ DirectedOfferCounterCreate::doApply()
     counter->at(sfQuantity) = ctx_.tx[sfQuantity];
     counter->at(sfAmount) = amount;
     counter->at(~sfExpiration) = ctx_.tx[~sfExpiration];
-
-    if (!isXRP(amount))
-    {
-        auto const xferRate = transferRate(view(), amount);
-        if (xferRate != kParityRate)
-            counter->at(sfTransferRate) = xferRate.value;
-    }
-
     counter.insert();
 
     {
@@ -242,30 +221,10 @@ DirectedOfferCounterCreate::doApply()
         counter->at(sfDestinationNode) = *page;
     }
 
-    AccountID const issuer = amount.getIssuer();
-    if (!isXRP(amount) && amount.holds<Issue>() && issuer != seller)
-    {
-        auto const page =
-            view().dirInsert(keylet::ownerDir(issuer), counterKeylet, describeOwnerDir(issuer));
-        if (!page)
-            return tecDIR_FULL;  // LCOV_EXCL_LINE
-        counter->at(sfIssuerNode) = *page;
-    }
-
-    if (isXRP(amount))
-    {
-        sle->at(sfBalance) -= amount;
-    }
-    else if (
-        auto const ter = std::visit(
-            [&]<class T>(T const&) {
-                return escrowLockApplyHelper<T>(view(), issuer, accountID_, amount, j_);
-            },
-            amount.asset().value());
+    if (auto const ter =
+            lockDirectedOfferAmount(view(), sle, counter.mutableRawSle(), amount, seller, j_);
         !isTesSuccess(ter))
-    {
         return ter;  // LCOV_EXCL_LINE
-    }
 
     increaseOwnerCount(ctx_.getApplyViewContext(), sle, 1, j_);
     addSponsorToLedgerEntry(ctx_.getApplyViewContext(), counter.mutableRawSle());

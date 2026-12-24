@@ -268,7 +268,7 @@ class DirectedOffer_test : public beast::unit_test::Suite
         Account const bob{"bob"};
 
         MPTTester mptGw(env, gw, {.holders = {alice, bob}});
-        mptGw.create({.ownerCount = 1, .flags = tfMPTCanEscrow | tfMPTCanTransfer});
+        mptGw.create({.ownerCount = 1, .flags = tfMPTCanEscrow | tfMPTCanTransfer | tfMPTCanTrade});
         mptGw.authorize({.account = alice});
         mptGw.authorize({.account = bob});
         auto const mpt = mptGw["MPT"];
@@ -311,7 +311,7 @@ class DirectedOffer_test : public beast::unit_test::Suite
         IouSetup const s{env};
 
         MPTTester mptGw(env, s.gw, {.holders = {s.alice, s.bob}, .fund = false});
-        mptGw.create({.ownerCount = 1, .flags = tfMPTCanTransfer});
+        mptGw.create({.ownerCount = 1, .flags = tfMPTCanTransfer | tfMPTCanTrade});
         mptGw.authorize({.account = s.alice});
         mptGw.authorize({.account = s.bob});
         auto const mpt = mptGw["MPT"];
@@ -408,7 +408,8 @@ class DirectedOffer_test : public beast::unit_test::Suite
             Account const bob{"bob"};
             MPTTester mptGw(env, gw, {.holders = {alice, bob}});
             mptGw.create(
-                {.ownerCount = 1, .flags = tfMPTCanEscrow | tfMPTCanTransfer | tfMPTCanLock});
+                {.ownerCount = 1,
+                 .flags = tfMPTCanEscrow | tfMPTCanTransfer | tfMPTCanTrade | tfMPTCanLock});
             mptGw.authorize({.account = alice});
             mptGw.authorize({.account = bob});
             auto const mpt = mptGw["MPT"];
@@ -450,7 +451,8 @@ class DirectedOffer_test : public beast::unit_test::Suite
         env.close();
 
         auto const seq = env.seq(alice);
-        env(create(alice, big, xrpIssue(), {{STAmount{usd.issue(), std::uint64_t{1}, -1}, XRP(1)}}),
+        env(create(
+                alice, big, xrpIssue(), {{STAmount{usd.issue(), std::uint64_t{1}, -1}, drops(1)}}),
             Counterparties({bob}));
         env.close();
 
@@ -661,7 +663,7 @@ public:
         Account const carol{"carol"};
 
         MPTTester mptGw(env, gw, {.holders = {alice, bob, carol}});
-        mptGw.create({.ownerCount = 1, .flags = tfMPTCanEscrow | tfMPTCanTransfer});
+        mptGw.create({.ownerCount = 1, .flags = tfMPTCanEscrow | tfMPTCanTransfer | tfMPTCanTrade});
         mptGw.authorize({.account = alice});
         mptGw.authorize({.account = bob});
         mptGw.authorize({.account = carol});
@@ -804,8 +806,11 @@ public:
         env(counter(s.bob, offerID, s.usd(5), XRP(0)), Ter(temBAD_AMOUNT));
         env(counter(s.bob, offerID, s.usd(0), XRP(1)), Ter(temBAD_AMOUNT));
         env(counter(s.bob, offerID, s.usd(11), XRP(1)), Ter(tecINSUFFICIENT_FUNDS));
-        env(counter(s.bob, offerID, XRP(5), XRP(1)), Ter(tecWRONG_ASSET));
-        env(counter(s.bob, offerID, s.usd(5), s.usd(1)), Ter(tecWRONG_ASSET));
+        // The two legs are never the same asset.
+        env(counter(s.bob, offerID, XRP(5), XRP(1)), Ter(temBAD_AMOUNT));
+        env(counter(s.bob, offerID, s.usd(5), s.usd(1)), Ter(temBAD_AMOUNT));
+        env(counter(s.bob, offerID, XRP(5), s.usd(1)), Ter(tecWRONG_ASSET));
+        env(counter(s.bob, offerID, s.usd(5), s.gw["EUR"](1)), Ter(tecWRONG_ASSET));
         env(counter(s.bob, uint256{1}, s.usd(5), XRP(1)), Ter(tecNO_ENTRY));
 
         // A bid may be for less than the smallest tier.

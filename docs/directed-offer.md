@@ -25,7 +25,8 @@ The XRPL has no way to do this today:
 **Sold asset.** What the seller delivers. Locked in full when the offer is created, so the
 seller cannot sell it twice. Locking reuses the token-escrow helpers
 (`escrowLockApplyHelper` / `escrowUnlockApplyHelper` in `include/xrpl/ledger/helpers/EscrowHelpers.h`),
-so the same issuer controls apply as for token escrow.
+so the same issuer controls apply as for token escrow, and more: see "Issuer and account
+controls".
 
 **Payment asset.** What the buyer pays with. Not locked; taken from the buyer at accept time.
 
@@ -42,7 +43,10 @@ A tier covers quantities from its `MinQuantity` up to, not including, the next t
 
 A purchase of quantity `q` uses the tier with the largest `MinQuantity` not greater than `q`,
 and the whole purchase is priced at that tier: `payment = q × UnitPrice`, rounded up in the
-seller's favour. The first tier's `MinQuantity` is the smallest quantity anyone can buy.
+seller's favour to the next amount the payment asset can represent. The product is computed
+in exact integer arithmetic (`directedOfferProduct`), so a positive quantity never costs zero
+and the price does not depend on which amendments select `Number` precision. The first tier's
+`MinQuantity` is the smallest quantity anyone can buy.
 
 Example: tiers `{1 → 10}`, `{10 → 9}`, `{20 → 8}`.
 
@@ -53,30 +57,35 @@ Example: tiers `{1 → 10}`, `{10 → 9}`, `{20 → 8}`.
 | 25 | 20+ | 200 |
 
 **Partial fills.** A buyer may take any allowed quantity up to what remains. Buyers on the
-list share the remainder first come, first served. When the remainder drops below the first
-tier's `MinQuantity`, the offer closes and the remainder goes back to the seller.
+list share the remainder first come, first served. The offer closes when nothing is left.
+When the remainder drops below the first tier's `MinQuantity`, the offer closes and the
+remainder goes back to the seller, if the seller can receive it. If the seller cannot (its
+trust line is gone, or its authorization was withdrawn), the purchase still succeeds and the
+remainder stays in the offer until the seller cancels it: a purchase never fails for a reason
+on the seller's side.
 
 ## Ledger entry: `DirectedOffer`
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
 | `Account` | AccountID | yes | Seller and owner. |
-| `Amount` | Amount | yes | Sold asset still locked in the offer. |
+| `Amount` | Amount | yes | Sold asset still locked in the offer. Always positive. |
 | `PaymentAsset` | Issue | yes | Asset the buyer pays with. |
 | `PriceTiers` | Array of `PriceTier` | yes | 1–8 tiers: `MinQuantity` (Amount), `UnitPrice` (Amount). |
 | `Counterparties` | Array of `CounterpartyEntry` | one of | 1–8 accounts allowed to buy, each in a `CounterpartyEntry` with an `Account`. |
 | `DomainID` | Hash256 | one of | Permissioned domain whose members may buy. |
 | `Expiration` | UInt32 | no | After this time no one can buy and anyone can cancel. |
-| `TransferRate` | UInt32 | IOU only | Issuer transfer rate locked at creation, as token escrow does. |
+| `TransferRate` | UInt32 | no | Issuer transfer rate locked at creation, as token escrow does. Present for an IOU or MPT whose rate was not parity. |
 | `OwnerNode` | UInt64 | yes | Position in the seller's owner directory. |
 | `IssuerNode` | UInt64 | IOU only | Position in the sold IOU's issuer directory, as token escrow records it. |
 | `Sponsor` | AccountID | no | Common field: the account paying the owner reserve, if reserve-sponsored. |
-| `Sequence` | UInt32 | yes | Seller's sequence at creation; with `Account` it forms the keylet. |
+| `Sequence` | UInt32 | yes | Seller's sequence or ticket number at creation; with `Account` it forms the keylet. |
 | `PreviousTxnID`, `PreviousTxnLgrSeq` | | yes | Standard threading fields. |
 
 The entry is linked into the seller's owner directory only and counts one owner reserve.
 Buyers learn the offer ID off-ledger from the seller. Linking it into every buyer's directory
-is left for later, because it costs a directory entry per buyer.
+is left for later, because it costs a directory entry per buyer. Every field but `Amount` (and
+`Sponsor`) is fixed for the life of the entry.
 
 ## Transactions
 
@@ -86,48 +95,66 @@ Fields: `Amount`, `PaymentAsset`, `PriceTiers`, `Counterparties` or `DomainID`, 
 
 - preflight: `Amount` positive; `PaymentAsset` differs from the sold asset; tiers 1–8,
   `MinQuantity` positive, strictly increasing and not above `Amount`, every `UnitPrice`
-  positive and in `PaymentAsset`; exactly one of `Counterparties` and `DomainID`; the list
-  has 1–8 unique accounts and excludes the seller.
+  positive and in `PaymentAsset`; the price of the whole `Amount` at every tier is
+  representable in `PaymentAsset` (`temBAD_AMOUNT` otherwise), so every quantity the offer
+  allows can be priced; exactly one of `Counterparties` and `DomainID`; the list has 1–8
+  unique accounts, none the seller or the zero account (`temINVALID_ACCOUNT_ID`).
 - preclaim: the same checks as `EscrowCreate` for the sold asset (issuer allows locking with
   `lsfAllowTrustLineLocking` or `lsfMPTCanEscrow`, the seller is authorized, nothing frozen or
-  locked, enough spendable balance); the seller is not the issuer of the sold asset; the
-  domain exists; `Expiration` is in the future; the seller has the reserve.
-- doApply: lock `Amount`, create the entry, link it into the owner directory, increment the
-  owner count.
+  locked, enough spendable balance); the seller is not the issuer of the sold asset; an MPT on
+  either leg is tradable (`lsfMPTCanTrade`); the seller already holds the payment asset, is
+  authorized for it and not frozen; the domain exists; each named counterparty exists and both
+  legs are transferable between it and the seller; `Expiration` is in the future.
+- doApply: check the reserve, create the entry, link it into the owner directory, lock
+  `Amount`, increment the owner count.
 
 ### `DirectedOfferAccept` (named buyer)
 
-Fields: `OfferID`, `Quantity` (in the sold asset), optional `SendMax` (payment ceiling, in `PaymentAsset`).
+Fields: `DirectedOfferID`, `Quantity` (in the sold asset), optional `SendMax` (payment ceiling,
+in `PaymentAsset`).
 
-- preclaim: the offer exists and has not expired (`tecEXPIRED`); the buyer is on the list or
-  in the domain (`tecNO_PERMISSION`); `Quantity` is at least the first tier's `MinQuantity` and
-  at most `Amount`; the payment, including any transfer fee, is within the buyer's balance and
-  `SendMax`; the buyer can hold the sold asset and the seller can hold the payment asset
-  (trust line or MPToken exists, authorized, not frozen or locked).
+- preflight: `Quantity` positive; `SendMax` positive and not in the same asset as `Quantity`.
+- preclaim: the offer exists (`tecNO_ENTRY`) and has not expired (`tecEXPIRED`); the buyer is
+  not the seller and is on the list or in the domain (`tecNO_PERMISSION`); `Quantity` is in the
+  sold asset (`tecWRONG_ASSET`), at most `Amount` (`tecINSUFFICIENT_FUNDS`), can be taken from
+  it exactly (`tecPRECISION_LOSS`) and reaches the first tier (`tecINSUFFICIENT_PAYMENT`); the
+  payment, including any transfer fee, is within `SendMax` (`tecPATH_PARTIAL`) and the buyer's
+  balance (`tecUNFUNDED_PAYMENT`); then the payment-leg and delivery-leg checks under "Issuer
+  and account controls".
 - doApply, as one unit:
   1. send the payment from buyer to seller (the buyer bears the payment asset's transfer fee,
-     as in a `Payment`);
+     as in a `Payment`); an XRP payment must leave the buyer above its reserve;
   2. release `Quantity` of the sold asset from the lock to the buyer, applying the locked
-     `TransferRate`, as `EscrowFinish` does;
-  3. reduce `Amount`; if it falls below the first tier's `MinQuantity`, release the
-     remainder to the seller and delete the entry.
+     `TransferRate`, as `EscrowFinish` does; the buyer's trust line or MPToken is created if
+     missing;
+  3. reduce `Amount` and close the offer by the partial-fill rule above.
 
   A failure at any step returns a `tec` and the transactor rolls the whole transaction back,
   so neither leg settles alone.
 
+Without `SendMax` the buyer pays whatever the tier price and the issuer's transfer fee come to
+when the transaction applies. A buyer who wants a ceiling sets `SendMax`.
+
 ### `DirectedOfferCancel`
 
-Fields: `OfferID`.
+Fields: exactly one of `DirectedOfferID` and `DirectedOfferCounterID`.
+
+For an offer:
 
 - Allowed for the seller at any time, and for any account after `Expiration`.
-- Releases the remaining `Amount` to the seller, removes the entry from the owner directory
-  and decrements the owner count.
+- Returns the remaining `Amount` to the seller with no transfer fee and without applying the
+  seller's trust-line limit, removes the entry from the owner and issuer directories and
+  releases the reserve.
+- As `EscrowCancel` requires, the seller must still be authorized to hold what comes back
+  (`tecNO_AUTH`, or `tecNO_LINE` under `lsfRequireAuth` with the line gone). Only the seller's
+  own cancel can re-create a trust line or MPToken that is gone; anyone else's cancel then
+  returns `tecNO_LINE` or `tecOBJECT_NOT_FOUND`.
 
 ## Counteroffers
 
 A named buyer who wants a different price or quantity locks a bid against the offer. The
 seller takes it with `DirectedOfferAccept`, and both locked legs settle in one transaction. The
-seller does not reply with a counter of its own: it takes the bid, ignores it, or cancels and
+seller does not reply with a counter of its own: it takes the bid, declines it, or cancels and
 creates a new offer. So there is no chain of counters to track.
 
 A bid is not a reverse `DirectedOffer`. Its price is one total for the whole quantity, not a
@@ -144,29 +171,34 @@ seller's asset that is already locked instead of locking a second copy.
 | `Quantity` | Amount | yes | How much of the sold asset the buyer wants. |
 | `Amount` | Amount | yes | Total payment locked from the buyer, in the offer's `PaymentAsset`. |
 | `Expiration` | UInt32 | no | After this time the seller cannot take it and anyone can cancel. |
-| `TransferRate` | UInt32 | IOU only | Issuer transfer rate of the payment, locked at creation. |
+| `TransferRate` | UInt32 | no | Issuer transfer rate of the payment, locked at creation, when not parity. |
 | `OwnerNode` | UInt64 | yes | Position in the buyer's owner directory. |
-| `DestinationNode` | UInt64 | yes | Position in the seller's owner directory, so the seller finds its bids with `account_objects`. |
-| `IssuerNode` | UInt64 | IOU only | Position in the payment IOU's issuer directory. |
+| `DestinationNode` | UInt64 | no | Position in the seller's owner directory, so the seller finds its bids with `account_objects`. Absent once the bid has been detached (see below). |
+| `IssuerNode` | UInt64 | IOU only | Position in the payment IOU's issuer directory, when the issuer is not the seller. |
 | `Sponsor`, `Sequence`, `PreviousTxnID`, `PreviousTxnLgrSeq` | | | As on `DirectedOffer`. |
 
 It counts one owner reserve for the buyer and is linked from both directories, as an `Escrow`
-is linked from its owner's and its destination's.
+is linked from its owner's and its destination's. No field changes after creation except that
+`DestinationNode` is removed when the bid is detached.
 
 ### `DirectedOfferCounterCreate` (named buyer)
 
 Fields: `DirectedOfferID`, `Quantity` (in the sold asset), `Amount` (total, in `PaymentAsset`),
 optional `Expiration`.
 
-- preflight: `Quantity` and `Amount` positive; `DirectedOfferID` non-zero; `Expiration` non-zero.
-- preclaim: the offer exists and has not expired; the buyer is not the seller and is on the list
-  or in the domain; `Quantity` is in the sold asset, at most the offer's `Amount` and can be taken
-  from it exactly; `Amount` is in `PaymentAsset`; the `EscrowCreate` lock checks for `Amount`,
-  with the seller as destination; the buyer can receive the sold asset. `Quantity` need not
-  reach the first tier: the price tiers do not apply to a bid.
-- doApply: lock `Amount` (XRP from the balance above the reserve, a token with
-  `escrowLockApplyHelper`), create the entry, link it into both directories, add one to the
-  buyer's owner count.
+- preflight: `Quantity` and `Amount` positive and in different assets; `DirectedOfferID`
+  non-zero; `Expiration` non-zero.
+- preclaim: the offer exists and neither it nor the bid has expired; the buyer is not the
+  seller and is on the list or in the domain; `Quantity` is in the sold asset, at most the
+  offer's `Amount` and can be taken from it exactly; `Amount` is in `PaymentAsset`; the
+  `EscrowCreate` lock checks for `Amount`, with the seller as destination; then both locked
+  legs must be releasable now, exactly as the take checks again (see "Issuer and account
+  controls"). In particular the buyer must already hold the sold asset, because the seller's
+  take cannot create the buyer's trust line or MPToken. `Quantity` need not reach the first
+  tier: the price tiers do not apply to a bid.
+- doApply: check the reserve, create the entry, link it into both directories, lock `Amount`
+  (XRP from the balance above the reserve, a token with `escrowLockApplyHelper`), add one to
+  the buyer's owner count.
 
 ### Taking a bid: `DirectedOfferAccept` with `DirectedOfferCounterID` (seller)
 
@@ -179,44 +211,119 @@ optional `Expiration`.
 
 Taking a bid:
 
-- preclaim: the bid and its offer exist; the submitter is the offer's seller; neither has
-  expired; the buyer is still allowed (domain membership can lapse); `Quantity` is still at most
-  the offer's `Amount`; the delivery-leg checks of a normal accept; the seller can receive the
-  payment asset.
+- preclaim: the bid and its offer exist (`tecNO_ENTRY`); the submitter is the offer's seller
+  and the bid has not been detached (`tecNO_PERMISSION`); neither has expired; the buyer is
+  still allowed (domain membership can lapse); `Quantity` is still at most the offer's
+  `Amount`; both locked legs are releasable.
 - doApply, as one unit:
-  1. release the bid's `Amount` to the seller, applying its locked `TransferRate`, as
+  1. release `Quantity` of the sold asset from the offer to the buyer, applying the offer's
+     locked `TransferRate`, and reduce or close the offer by the partial-fill rule. The buyer
+     asked for this quantity, so its trust-line limit is not applied; its holding is never
+     created by the seller's transaction;
+  2. release the bid's `Amount` to the seller, applying the bid's locked `TransferRate`, as
      `EscrowFinish` delivers; the seller's holding may be created, since the seller submits;
-  2. release `Quantity` of the sold asset from the offer to the buyer, as a normal accept does;
-  3. delete the bid, and reduce or close the offer by the same rule as a normal accept.
+  3. delete the bid.
 
-### Withdrawing a bid: `DirectedOfferCancel` with `DirectedOfferCounterID`
+  The delivery leg runs first so that, when the bid empties the offer, the offer's reserve is
+  released before the seller's payment holding may need one.
 
-`DirectedOfferCancel` takes exactly one of `DirectedOfferID` and `DirectedOfferCounterID`, as
-`NFTokenCancelOffer` cancels offers of either kind. A bid may be cancelled by the buyer or the
-seller at any time, and by anyone once it has expired or its offer no longer exists. Cancelling
-returns `Amount` to the buyer with no transfer fee, removes the entry from both directories and
-releases the reserve.
+### Withdrawing or declining a bid: `DirectedOfferCancel` with `DirectedOfferCounterID`
+
+A bid may be cancelled by the buyer or the seller at any time, and by anyone once it has
+expired or its offer no longer exists. Cancelling returns `Amount` to the buyer with no
+transfer fee and without applying the buyer's trust-line limit, removes the entry from every
+directory and releases the reserve.
+
+**Detaching.** When someone other than the buyer cancels and the payment cannot be returned
+(the buyer's trust line is gone, or the buyer is no longer authorized), the bid is detached
+instead: it leaves the seller's directory and loses `DestinationNode`, the transaction
+succeeds, and the bid stays in the buyer's directory, still holding the payment, until the
+buyer cancels it. A detached bid cannot be taken, and no longer blocks the seller's
+`AccountDelete`. This stops a buyer pinning entries in a seller's directory. Cancelling a bid
+that is already detached, by anyone but the buyer, fails with the refund's result code. When
+the seller issued the locked IOU, the directory link is kept as `IssuerNode`, so the issuer
+still accounts for the lock.
 
 A bid outlives its offer: when the offer closes, its bids stay until someone cancels them.
 Deleting them with the offer would make closing cost one step per bid.
 
+## Issuer and account controls
+
+A `DirectedOffer` and a `DirectedOfferCounter` can both be cancelled by their owner, so what
+they lock stays under the issuer's controls until it is delivered. This is stricter than
+`EscrowFinish` on purpose. One check, `checkDirectedOfferRelease`, covers both locked legs
+(the sold asset going from seller to buyer, and a bid's payment going from buyer to seller):
+
+- an MPT must be tradable (`lsfMPTCanTrade`) as well as transferable; the issuer can withdraw
+  either after the lock;
+- the locker is not frozen or locked in the asset, and an MPT holder is still authorized;
+- the receiver is authorized and not deep frozen or locked;
+- the receiver already holds the asset when the delivering transaction cannot create the
+  holding (the buyer, when the seller takes a bid);
+- the asset is transferable between the two parties (`canTransfer`; for an IOU this is the
+  issuer's rippling rule and returns `terNO_RIPPLE`, as `VaultDeposit` does);
+- an MPT delivery that would round down to zero after the transfer fee is refused
+  (`tecPRECISION_LOSS`).
+
+The payment leg of a normal accept is a direct send from buyer to seller. It checks: the
+asset is tradable; the buyer is not frozen and holds enough; the seller still holds the asset,
+is authorized and not frozen; the asset is transferable. It does not apply the seller's
+trust-line limit: creating the offer is the seller's consent to receive the payment asset.
+
+Other rules:
+
+- **Deposit authorization** is not consulted. A seller names its buyers when it creates the
+  offer, and a buyer chooses the seller by bidding, which is the consent `DepositAuth` exists
+  to obtain.
+- **Trust-line limits** are not applied to a party receiving what it asked for (the buyer's
+  quantity, the seller's payment) or getting its own locked funds back.
+- **Same-currency IOUs.** When the sold and payment assets are IOUs with one currency code
+  from two issuers, a buyer that has set its own global freeze, or frozen its own side of the
+  sold asset's line, is refused with `tecFROZEN`. The freeze invariant would otherwise fail
+  the transaction.
+- **Domain offers** do not require the seller to be a member of the domain. The domain says
+  who may buy.
+- **Account deletion.** Both entry types block `AccountDelete` for every account whose
+  directory lists them, and `account_objects` reports them with `deletion_blockers_only`.
+- **`gateway_balances`** counts IOUs locked in offers and bids as `locked`, as it does escrows.
+
 ## Amendment
 
-All four transactions and both ledger entries are gated by a new
-`XRPL_FEATURE(DirectedOffer, Supported::No, VoteBehavior::DefaultNo)`. With it disabled,
-every transaction returns `temDISABLED` and nothing else changes.
+All four transactions and both ledger entries are gated by
+`XRPL_FEATURE(DirectedOffer, Supported::Yes, VoteBehavior::DefaultNo)`. With it disabled,
+every transaction returns `temDISABLED` and nothing else changes. The transactions also
+require `TokenEscrow`, `MPTokensV1`, `fixTokenEscrowV1`, `fixCleanup3_1_3`, `fixCleanup3_4_0`
+and `fixCleanup3_5_0` (`directedOfferFeaturesEnabled`): the lock and release reuse the
+token-escrow helpers, whose MPT accounting, locked-MPToken deletion guard and transfer-fee
+arithmetic are only correct with those fixes.
+
+`Supported::Yes` is what lets a standalone node enable the amendment at genesis for the demo;
+a server never votes for it by default. It must go back through review before any network
+votes on it.
 
 ## Invariants
 
-Not yet implemented: the transactors' invariant hooks are empty. The protocol-wide checks
-(no XRP created, MPT and trust-line rules) do run; these are the offer-specific ones still
-to write.
+A protocol invariant, `ValidDirectedOffer` (`src/libxrpl/tx/invariants/DirectedOfferInvariant.cpp`),
+runs on every transaction:
 
-- The sum of `Amount` over `DirectedOffer` entries matches what is locked: for MPTs the
-  issuance's `LockedAmount` and holders' `LockedAmount`, for IOUs the balance held at the issuer.
-- An accept moves exactly `Quantity` of the sold asset to the buyer (less any locked transfer
-  fee) and exactly the computed payment to the seller (plus any transfer fee from the buyer).
-- No XRP is created.
+- only `DirectedOfferCreate` creates a `DirectedOffer` and only `DirectedOfferCounterCreate`
+  creates a `DirectedOfferCounter`; only `DirectedOfferAccept` and `DirectedOfferCancel` delete
+  them; a failed transaction touches none;
+- an existing offer may only have its `Amount` reduced, in the same asset, by
+  `DirectedOfferAccept`; a bid may only lose `DestinationNode` (and gain `IssuerNode` in its
+  place) in `DirectedOfferCancel`; `SponsorshipTransfer` may change `Sponsor` only;
+- a stored `Amount` is positive, and for an MPT within the protocol maximum;
+- a new offer is well formed: tiers, counterparties or domain, and assets as preflight
+  requires; a new bid names an existing offer, its seller as `Destination`, a `Quantity` in the
+  sold asset and an `Amount` in the payment asset.
+
+Each transactor also checks its own result (`visitInvariantEntry` / `finalizeInvariants`):
+the entry it created or deleted is the one the transaction names, a purchase reduces the
+offer by exactly `Quantity`, a taken bid deletes that bid and reduces its offer by the bid's
+`Quantity`.
+
+The protocol-wide checks (no XRP created, MPT and trust-line rules, frozen transfers) run as
+for every transaction.
 
 ## Delegation, sponsorship and Batch
 
@@ -224,19 +331,21 @@ All four follow the patterns the existing Escrow and Check transactions use.
 
 **Delegation.** All four transactions are declared `Delegation::Delegable` in
 `transactions.macro`, so an account can let another account submit them on its behalf
-with `DelegateSet`. A delegated accept still checks the delegating account, not the
-submitter, against `Counterparties` or the domain. No granular permissions in this version.
+with `DelegateSet`. A delegated transaction acts for the delegating account everywhere: it is
+the delegating account that is checked against `Counterparties` or the domain, that pays and
+that receives. One delegation covers both buying at the tier price and taking bids as the
+seller; there are no granular permissions in this version.
 
 **Sponsorship.** `Sponsor`, `SponsorFlags` and `SponsorSignature` are common transaction
 fields, and `Sponsor` is a common ledger-entry field.
 
 - Fee sponsorship works for all four transactions with no extra code.
-- Reserve sponsorship: add all four to the allow-list in `isReserveSponsorAllowed`
-  (`src/libxrpl/ledger/helpers/SponsorHelpers.cpp`). On a reserve-sponsored create, the
+- Reserve sponsorship: all four are in the allow-list in `isReserveSponsorAllowed`
+  (`src/libxrpl/ledger/helpers/SponsorHelpers.cpp`). On a reserve-sponsored create or bid, the
   sponsor pays the entry's owner reserve and the entry records `Sponsor`, as
-  `EscrowCreate` does. Cancel, and an accept that closes the offer, release the reserve
-  to whoever paid it. An accept that creates a trust line or MPToken for the buyer may be
-  reserve-sponsored for the buyer.
+  `EscrowCreate` does. Cancel, and an accept that closes the offer or takes the bid, release
+  the reserve to whoever paid it. An accept that creates a trust line or MPToken for the buyer
+  may be reserve-sponsored for the buyer.
 
 **Batch.** All four may be `Batch` inner transactions. They are not added to
 `Batch::kDisabledTxTypes`. This lets a buyer pair an accept with other steps atomically,
@@ -258,22 +367,31 @@ accept, in one batch.
 - `UnitPrice` is per smallest unit of the sold asset as the ledger stores it. For an IOU or
   MPT that is one token; for XRP it is one drop, so an XRP sale needs a very small
   `UnitPrice`. Pricing XRP per whole XRP is a change for a later version.
-- An accept that pays the seller in an IOU uses a direct credit (`accountSend`) and does not
-  check the seller's trust-line limit; creating the offer is taken as the seller's consent
-  to receive the payment asset.
-- `DirectedOfferAccept` may create the buyer's trust line or MPToken for the sold asset,
-  as `EscrowFinish` does for its destination.
+- A sold token with a transfer fee delivers less than `Quantity` to the buyer, as
+  `EscrowFinish` does: the fee comes out of the locked amount. The buyer still pays the tier
+  price for the whole `Quantity`. There is no `DeliverMin`; a delivery of zero is refused.
+- `DirectedOfferAccept` declares its XRP spend to the transaction queue as `SendMax` when
+  that is in XRP, and as zero otherwise, because the price is not known before the offer is
+  read.
+- The lock, release and refund logic is in `DirectedOfferHelpers` and shared by all four
+  transactors.
 
 ## Settled choices
 
 - Repeat buys: a buyer may accept several times while the offer has enough left.
 - Rounding: `q × UnitPrice` always rounds up, in the seller's favour.
+- A purchase never fails because of the seller's trust line: a remainder that cannot be
+  returned waits in the offer.
+- A seller can always get a bid out of its directory: by taking it, by declining it, or, when
+  the payment cannot be returned, by detaching it.
 
 ## Out of scope for the proof of concept
 
-- Counters to a bid: the seller takes or ignores a bid and does not reply with its own.
+- Counters to a bid: the seller takes or declines a bid and does not reply with its own.
 - Deleting an offer's bids when the offer closes.
 - Issuers selling their own token (primary issuance). Token escrow forbids an issuer locking
   its own token; supporting it means a different lock path. Planned as a second phase.
 - Linking offers into buyers' owner directories.
 - Granular delegation permissions for the new transactions.
+- A `DeliverMin` on accepts and bids for sold tokens with a transfer fee.
+- A `DeliveredAmount` in transaction metadata.

@@ -313,6 +313,8 @@ doAccountObjects(rpc::JsonContext& context)
             {.name = jss::vault, .type = ltVAULT},
             {.name = jss::sponsorship, .type = ltSPONSORSHIP},
             {.name = jss::transaction_proposal, .type = ltTRANSACTION_PROPOSAL},
+            {.name = jss::directed_offer, .type = ltDIRECTED_OFFER},
+            {.name = jss::directed_offer_counter, .type = ltDIRECTED_OFFER_COUNTER},
         };
 
         typeFilter.emplace();

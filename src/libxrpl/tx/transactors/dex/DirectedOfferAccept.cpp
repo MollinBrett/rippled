@@ -1,6 +1,7 @@
 #include <xrpl/tx/transactors/dex/DirectedOfferAccept.h>
 
 #include <xrpl/basics/Log.h>
+#include <xrpl/basics/base_uint.h>
 #include <xrpl/beast/utility/Zero.h>
 #include <xrpl/beast/utility/instrumentation.h>
 #include <xrpl/ledger/ApplyView.h>
@@ -10,23 +11,22 @@
 #include <xrpl/ledger/entries/DirectedOfferEntry.h>
 #include <xrpl/ledger/helpers/AccountRootHelpers.h>
 #include <xrpl/ledger/helpers/DirectedOfferHelpers.h>
-#include <xrpl/ledger/helpers/EscrowHelpers.h>
+#include <xrpl/ledger/helpers/MPTokenHelpers.h>
 #include <xrpl/ledger/helpers/TokenHelpers.h>
 #include <xrpl/protocol/AccountID.h>
 #include <xrpl/protocol/Asset.h>
 #include <xrpl/protocol/Indexes.h>
+#include <xrpl/protocol/Issue.h>
+#include <xrpl/protocol/LedgerFormats.h>
 #include <xrpl/protocol/MPTAmount.h>
 #include <xrpl/protocol/MPTIssue.h>
 #include <xrpl/protocol/Protocol.h>
-#include <xrpl/protocol/Rate.h>
 #include <xrpl/protocol/SField.h>
 #include <xrpl/protocol/STAmount.h>
 #include <xrpl/protocol/STTx.h>
 #include <xrpl/protocol/TER.h>
 #include <xrpl/protocol/XRPAmount.h>
 #include <xrpl/tx/Transactor.h>
-
-#include <variant>
 
 namespace xrpl {
 
@@ -51,8 +51,39 @@ buyerCost(
     return addTransferFee(price, transferRate(view, price));
 }
 
+// A purchase debits the buyer in one IOU and credits it in another. When the
+// two share a currency code, the freeze invariant reads them as one currency
+// passing through the buyer, and applies the freeze flags the buyer itself
+// set. Refuse that purchase here, with a result the buyer can act on.
+TER
+checkBuyerOwnFreeze(
+    ReadView const& view,
+    AccountID const& buyer,
+    Asset const& sold,
+    Asset const& payment)
+{
+    if (!sold.holds<Issue>() || !payment.holds<Issue>() || isXRP(sold) || isXRP(payment))
+        return tesSUCCESS;
+
+    auto const& soldIssue = sold.get<Issue>();
+    auto const& paymentIssue = payment.get<Issue>();
+    if (soldIssue.currency != paymentIssue.currency || buyer == soldIssue.account ||
+        buyer == paymentIssue.account)
+        return tesSUCCESS;
+
+    auto const sleBuyer = view.read(keylet::account(buyer));
+    if (sleBuyer && sleBuyer->isFlag(lsfGlobalFreeze))
+        return tecFROZEN;
+
+    auto const line = view.read(keylet::trustLine(buyer, soldIssue));
+    if (line && line->isFlag(buyer > soldIssue.account ? lsfHighFreeze : lsfLowFreeze))
+        return tecFROZEN;
+
+    return tesSUCCESS;
+}
+
 // The seller takes a buyer's bid: both legs are already locked, so only who
-// may take it and whether each side can still receive are checked.
+// may take it and whether each locked leg can still be released are checked.
 TER
 preclaimTakeCounter(PreclaimContext const& ctx, UInt256 const& counterID)
 {
@@ -77,6 +108,13 @@ preclaimTakeCounter(PreclaimContext const& ctx, UInt256 const& counterID)
         return tecNO_PERMISSION;
     }
 
+    // A bid detached from the seller's directory was declined.
+    if (!counter->isFieldPresent(sfDestinationNode))
+    {
+        JLOG(ctx.j.debug()) << "The bid was declined and can only be cancelled.";
+        return tecNO_PERMISSION;
+    }
+
     if (hasExpired(ctx.view, offer->at(~sfExpiration)) ||
         hasExpired(ctx.view, counter->at(~sfExpiration)))
     {
@@ -97,27 +135,28 @@ preclaimTakeCounter(PreclaimContext const& ctx, UInt256 const& counterID)
         !isTesSuccess(ter))
         return ter;
 
-    if (auto const ter = checkDirectedOfferDelivery(ctx.view, seller, buyer, quantity);
+    // Delivery leg: the seller's transaction cannot create the buyer's
+    // holding.
+    if (auto const ter = checkDirectedOfferRelease(
+            ctx.view, seller, buyer, quantity, offer->at(~sfTransferRate), false, ctx.j);
         !isTesSuccess(ter))
         return ter;
 
-    // Payment leg: the locked payment can be released to the seller.
-    STAmount const amount = counter->at(sfAmount);
-    if (isXRP(amount))
-        return tesSUCCESS;
-
-    if (auto const ter = std::visit(
-            [&]<class T>(T const&) {
-                return escrowUnlockPreclaimHelper<T>(ctx.view, seller, amount);
-            },
-            amount.asset().value());
-        !isTesSuccess(ter))
-        return ter;
-
-    return canTransfer(ctx.view, amount.asset(), buyer, seller);
+    // Payment leg: the buyer's locked payment is released to the seller.
+    return checkDirectedOfferRelease(
+        ctx.view, buyer, seller, counter->at(sfAmount), counter->at(~sfTransferRate), true, ctx.j);
 }
 
 }  // namespace
+
+TxConsequences
+DirectedOfferAccept::makeTxConsequences(PreflightContext const& ctx)
+{
+    // A purchase paid in XRP spends at most its SendMax. Without one the price
+    // is not known until the offer is read.
+    auto const sendMax = ctx.tx[~sfSendMax];
+    return TxConsequences{ctx.tx, sendMax && isXRP(*sendMax) ? sendMax->xrp() : beast::kZero};
+}
 
 bool
 DirectedOfferAccept::checkExtraFeatures(PreflightContext const& ctx)
@@ -166,10 +205,14 @@ DirectedOfferAccept::preflight(PreflightContext const& ctx)
         return temBAD_AMOUNT;
     }
 
-    if (auto const sendMax = ctx.tx[~sfSendMax]; sendMax && *sendMax <= beast::kZero)
+    if (auto const sendMax = ctx.tx[~sfSendMax])
     {
-        JLOG(ctx.j.debug()) << "Malformed transaction: SendMax is not positive.";
-        return temBAD_AMOUNT;
+        // The payment asset always differs from the sold asset.
+        if (*sendMax <= beast::kZero || sendMax->asset() == quantity->asset())
+        {
+            JLOG(ctx.j.debug()) << "Malformed transaction: bad SendMax " << sendMax->getFullText();
+            return temBAD_AMOUNT;
+        }
     }
 
     return tesSUCCESS;
@@ -218,8 +261,9 @@ DirectedOfferAccept::preclaim(PreclaimContext const& ctx)
         directedOfferPrice(offer->getFieldArray(sfPriceTiers), quantity, paymentAsset);
     if (!price)
     {
-        JLOG(ctx.j.debug()) << "Quantity is below the smallest price tier.";
-        return tecINSUFFICIENT_PAYMENT;
+        JLOG(ctx.j.debug()) << "Quantity " << quantity.getFullText()
+                            << " is below the smallest price tier or cannot be priced.";
+        return price.error();
     }
 
     STAmount const cost = buyerCost(ctx.view, *price, buyer, seller);
@@ -237,10 +281,16 @@ DirectedOfferAccept::preclaim(PreclaimContext const& ctx)
         }
     }
 
-    // Payment leg: the buyer can pay, the seller can still receive, and
-    // nothing on either side is frozen or locked.
+    // Payment leg: the asset may be traded, nothing on either side is frozen
+    // or locked, the buyer can pay and the seller can still receive.
     if (!isXRP(paymentAsset))
     {
+        if (auto const ter = canTrade(ctx.view, paymentAsset); !isTesSuccess(ter))
+            return ter;
+
+        if (auto const ter = checkFrozen(ctx.view, buyer, paymentAsset); !isTesSuccess(ter))
+            return ter;
+
         if (buyer != paymentAsset.getIssuer())
         {
             STAmount const funds = accountHolds(
@@ -258,37 +308,24 @@ DirectedOfferAccept::preclaim(PreclaimContext const& ctx)
             }
         }
 
-        if (seller != paymentAsset.getIssuer())
-        {
-            if (paymentAsset.holds<Issue>())
-            {
-                auto const& issue = paymentAsset.get<Issue>();
-                if (!ctx.view.exists(keylet::trustLine(seller, issue.account, issue.currency)))
-                {
-                    JLOG(ctx.j.debug()) << "Seller no longer has a trust line for the payment.";
-                    return tecNO_LINE;
-                }
-            }
-            else if (!ctx.view.exists(
-                         keylet::mptoken(paymentAsset.get<MPTIssue>().getMptID(), seller)))
-            {
-                JLOG(ctx.j.debug()) << "Seller no longer holds the payment MPT.";
-                return tecOBJECT_NOT_FOUND;
-            }
-
-            if (auto const ter = requireAuth(ctx.view, paymentAsset, seller); !isTesSuccess(ter))
-                return ter;
-        }
-
-        if (auto const ter = checkFrozen(ctx.view, buyer, paymentAsset); !isTesSuccess(ter))
+        if (auto const ter = checkDirectedOfferHolder(ctx.view, seller, paymentAsset, ctx.j);
+            !isTesSuccess(ter))
             return ter;
-        if (auto const ter = checkFrozen(ctx.view, seller, paymentAsset); !isTesSuccess(ter))
-            return ter;
+
         if (auto const ter = canTransfer(ctx.view, paymentAsset, buyer, seller); !isTesSuccess(ter))
             return ter;
     }
 
-    return checkDirectedOfferDelivery(ctx.view, seller, buyer, quantity);
+    if (auto const ter = checkBuyerOwnFreeze(ctx.view, buyer, quantity.asset(), paymentAsset);
+        !isTesSuccess(ter))
+    {
+        JLOG(ctx.j.debug()) << "Buyer has frozen its own side of the exchange.";
+        return ter;
+    }
+
+    // Delivery leg: the buyer submits, so its holding may be created.
+    return checkDirectedOfferRelease(
+        ctx.view, seller, buyer, quantity, offer->at(~sfTransferRate), true, ctx.j);
 }
 
 TER
@@ -314,7 +351,7 @@ DirectedOfferAccept::doApply()
     if (!price)
     {
         // LCOV_EXCL_START
-        UNREACHABLE("xrpl::DirectedOfferAccept::doApply : preclaim found a price tier");
+        UNREACHABLE("xrpl::DirectedOfferAccept::doApply : preclaim priced the quantity");
         return tecINTERNAL;
         // LCOV_EXCL_STOP
     }
@@ -364,7 +401,6 @@ DirectedOfferAccept::doApply()
         quantity,
         true,
         preFeeBalance_,
-        false,
         j_);
     view().update(sleBuyer);
     return ter;
@@ -393,21 +429,6 @@ DirectedOfferAccept::takeCounter(UInt256 const& counterID)
 
     AccountID const buyer = counter->at(sfAccount);
     STAmount const quantity = counter->at(sfQuantity);
-
-    // Payment leg: release the locked payment to the seller, who submits and
-    // so may have its holding created.
-    if (auto const ter = closeDirectedOfferCounter(
-            ctx_.getApplyViewContext(),
-            counter.mutableRawSle(),
-            accountID_,
-            preFeeBalance_,
-            true,
-            j_);
-        !isTesSuccess(ter))
-        return ter;
-
-    // Delivery leg: release the quantity from the offer to the buyer, whose
-    // holding must already exist.
     auto const sleBuyer = view().peek(keylet::account(buyer));
     if (!sleBuyer)
     {
@@ -417,18 +438,25 @@ DirectedOfferAccept::takeCounter(UInt256 const& counterID)
         // LCOV_EXCL_STOP
     }
 
-    auto const ter = deliverDirectedOffer(
-        ctx_.getApplyViewContext(),
-        offer.mutableRawSle(),
-        sleBuyer,
-        sleBuyer->at(sfBalance).value().xrp(),
-        quantity,
-        false,
-        preFeeBalance_,
-        true,
-        j_);
+    // Delivery leg first: when the bid empties the offer, the offer's reserve
+    // is released before the seller's payment holding may need one.
+    if (auto const ter = deliverDirectedOffer(
+            ctx_.getApplyViewContext(),
+            offer.mutableRawSle(),
+            sleBuyer,
+            sleBuyer->at(sfBalance).value().xrp(),
+            quantity,
+            false,
+            preFeeBalance_,
+            j_);
+        !isTesSuccess(ter))
+        return ter;
     view().update(sleBuyer);
-    return ter;
+
+    // Payment leg: release the locked payment to the seller, who submits and
+    // so may have its holding created.
+    return closeDirectedOfferCounter(
+        ctx_.getApplyViewContext(), counter.mutableRawSle(), accountID_, preFeeBalance_, true, j_);
 }
 
 void
